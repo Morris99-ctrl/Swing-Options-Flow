@@ -1,0 +1,28 @@
+2026-11-29T22:58:17Z [INFO] Starting EOD Swing Options Flow Pipeline (2026-11-29T19:58:17.895126+00:00)
+2026-11-29T22:59:10Z [INFO] 
+📊 *XAUUSD Swing Options Brief* (2026-11-29)
+• Broker Spot Ref: `3,674.60` (GLD: `332.75` | Ratio: `11.0431`)
+• Regime: *NEGATIVE_GAMMA (Trend / Expansion)* (Net GEX: `$-344.42M`)
+• Gamma Flip: `3,674.36 (332.73)`
+• Call Wall: `3,865.09` (GLD `350.0`)
+• Put Wall: `3,699.45` (GLD `335.0`)
+• Top GEX Magnet: `3,699.45` | P/C OI: `2.27`
+
+🚨 *Triggered Swing Alerts:*
+- [ACTIONABLE] XAUUSD spot (3,674.60) is within 0.01% of Gamma Flip (3,674.36). Current regime: NEGATIVE_GAMMA (Trend / Expansion).
+- [ACTIONABLE] XAUUSD spot (3,674.60) is inside the Put Wall support zone (3,699.45 / GLD 335.0). Watch for multi-day bullish reversal confirmation.
+- [INFO] XAUUSD (GLD) Put/Call OI ratio is elevated at 2.27 (heavy downside hedging / potential fuel for short squeeze).
+2026-11-29T22:59:11Z [INFO] [XAUUSD] Put Wall Bounce Stats: {'target_symbol': 'XAUUSD', 'proxy_symbol': 'GLD', 'wall_type': 'PUT_WALL', 'zone_band_pct': 1.5, 'horizon_days': 5, 'sample_events': 3, 'avg_directional_net_ret_pct': 1.477, 'win_rate_pct': 100.0, 'avg_adverse_move_pct': -0.388, 'spread_cost_pct': 0.08}
+2026-11-29T22:59:13Z [INFO] 
+📊 *NAS100 Swing Options Brief* (2026-11-29)
+• Broker Spot Ref: `26,757.20` (QQQ: `650.76` | Ratio: `41.1168`)
+• Regime: *NEGATIVE_GAMMA (Trend / Expansion)* (Net GEX: `$-593.24M`)
+• Gamma Flip: `26,764.87 (650.95)`
+• Call Wall: `28,781.79` (QQQ `700.0`)
+• Put Wall: `24,670.11` (QQQ `600.0`)
+• Top GEX Magnet: `26,109.20` | P/C OI: `1.17`
+
+🚨 *Triggered Swing Alerts:*
+- [ACTIONABLE] NAS100 spot (26,757.20) is within 0.03% of Gamma Flip (26,764.87). Current regime: NEGATIVE_GAMMA (Trend / Expansion).
+2026-11-29T22:59:15Z [INFO] [NAS100] Put Wall Bounce Stats: {'target_symbol': 'NAS100', 'proxy_symbol': 'QQQ', 'wall_type': 'PUT_WALL', 'zone_band_pct': 1.5, 'horizon_days': 5, 'sample_events': 20, 'avg_directional_net_ret_pct': 0.612, 'win_rate_pct': 50.0, 'avg_adverse_move_pct': -1.73, 'spread_cost_pct': 0.08}
+2026-11-29T22:59:15Z [INFO] EOD Swing Pipeline completed.

@@ -1,0 +1,412 @@
+
+
+from __future__ import annotations
+
+from datetime import timezone
+import math
+from pathlib import Path
+from typing import Any
+import duckdb
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from config.settings import SWING_INSTRUMENTS
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+GEX_PROFILES_DIR = BASE_DIR / "data" / "processed" / "gex_profiles"
+DUCKDB_PATH = BASE_DIR / "data" / "processed" / "options_flow.duckdb"
+
+
+def _bs_gamma(spot: float, strike: float, t_years: float, iv: float, rate: float = 0.045) -> float:
+    """Computes Black-Scholes option gamma for a single contract."""
+    if spot <= 0.0 or strike <= 0.0 or t_years <= 0.0 or iv <= 0.0:
+        return 0.0
+    sqrt_t = math.sqrt(t_years)
+    d1 = (math.log(spot / strike) + (rate + 0.5 * iv * iv) * t_years) / (iv * sqrt_t)
+    return float(norm.pdf(d1) / (spot * iv * sqrt_t))
+
+
+def _get_proxy_symbol(target_symbol: str, cfg: Any) -> str:
+    """Extracts the primary option proxy symbol (`GLD`, `QQQ`) from a config dict or dataclass."""
+    if isinstance(cfg, dict):
+        return str(cfg.get("primary_proxy") or cfg.get("proxy") or target_symbol)
+    val = getattr(cfg, "primary_proxy", None) or getattr(cfg, "proxy", None)
+    return str(val) if val else str(target_symbol)
+
+
+def _symbol_candidates(target_symbol: str, proxy_symbol: str) -> list[str]:
+    """Returns candidate symbol values stored in `raw_option_chains`."""
+    out: list[str] = []
+    for sym in (target_symbol, proxy_symbol):
+        if sym and str(sym) not in out:
+            out.append(str(sym))
+    return out
+
+
+def _sum_open_interest(df: pd.DataFrame) -> float:
+    """Safely sums open interest across `"openInterest"` or `"open_interest"`."""
+    if df.empty:
+        return 0.0
+    oi_col = (
+        "openInterest"
+        if "openInterest" in df.columns
+        else ("open_interest" if "open_interest" in df.columns else None)
+    )
+    if oi_col is None:
+        return 0.0
+    return float(pd.to_numeric(df[oi_col], errors="coerce").fillna(0.0).sum())
+
+
+def resolve_non_zero_oi_snapshot(
+    con: duckdb.DuckDBPyConnection,
+    symbols: list[str],
+    latest_snapshot_date: str,
+) -> tuple[str, pd.DataFrame]:
+    """
+    Returns (effective_snapshot_date, contracts_df) from `raw_option_chains`.
+    If `latest_snapshot_date` has zero total open interest, falls back to the
+    most recent earlier snapshot_date with positive open interest.
+    """
+    placeholders = ", ".join(["?"] * len(symbols))
+
+    latest_df = con.execute(
+        f"""
+        SELECT *
+        FROM raw_option_chains
+        WHERE symbol IN ({placeholders}) AND CAST(snapshot_date AS VARCHAR) = ?
+        """,
+        [*symbols, str(latest_snapshot_date)],
+    ).fetchdf()
+
+    if not latest_df.empty and _sum_open_interest(latest_df) > 0:
+        return str(latest_snapshot_date), latest_df
+
+    prior_dates = con.execute(
+        f"""
+        SELECT DISTINCT CAST(snapshot_date AS VARCHAR) AS snap_str
+        FROM raw_option_chains
+        WHERE symbol IN ({placeholders}) AND CAST(snapshot_date AS VARCHAR) < ?
+        ORDER BY snap_str DESC
+        """,
+        [*symbols, str(latest_snapshot_date)],
+    ).fetchall()
+
+    for (cand_date,) in prior_dates:
+        cand_df = con.execute(
+            f"""
+            SELECT *
+            FROM raw_option_chains
+            WHERE symbol IN ({placeholders}) AND CAST(snapshot_date AS VARCHAR) = ?
+            """,
+            [*symbols, str(cand_date)],
+        ).fetchdf()
+        if not cand_df.empty and _sum_open_interest(cand_df) > 0:
+            print(
+                f"[INFO] Snapshot {latest_snapshot_date} for {symbols} had 0 OI; "
+                f"falling back to non-zero OI snapshot {cand_date}."
+            )
+            return str(cand_date), cand_df
+
+    return str(latest_snapshot_date), latest_df
+
+
+def _infer_spot_price(contracts_df: pd.DataFrame, proxy_symbol: str) -> float:
+    """Extracts proxy spot price from contract rows or falls back to OI-weighted strike / defaults."""
+    for col in ("spot_price", "underlying_price", "proxy_spot", "spot"):
+        if col in contracts_df.columns:
+            vals = pd.to_numeric(contracts_df[col], errors="coerce").dropna()
+            vals = vals[vals > 0]
+            if not vals.empty:
+                return float(vals.iloc[0])
+
+    strikes = pd.to_numeric(contracts_df.get("strike", pd.Series(dtype=float)), errors="coerce")
+    oi_col = "openInterest" if "openInterest" in contracts_df.columns else "open_interest"
+    oi = pd.to_numeric(contracts_df.get(oi_col, pd.Series(dtype=float)), errors="coerce").fillna(0.0)
+    valid = (strikes > 0) & (oi > 0)
+    if valid.any():
+        return float((strikes[valid] * oi[valid]).sum() / oi[valid].sum())
+
+    return 330.0 if proxy_symbol.upper() == "GLD" else 500.0
+
+
+def enrich_chain_df(
+    chain_df: pd.DataFrame,
+    spot_price: float | None = None,
+    snapshot_date: str | None = None,
+    proxy_symbol: str = "GLD",
+    risk_free_rate: float = 0.045,
+) -> pd.DataFrame:
+    """
+    Contract-level enrichment routine expected by downstream modules (`backtest/swing_backtest.py`, etc.).
+    Normalizes camelCase/snake_case columns, computes DTE, IV, Black-Scholes gamma,
+    and per-contract dollar GEX (`signed_gex`, `call_gex`, `put_gex`).
+    """
+    if chain_df is None or chain_df.empty:
+        return pd.DataFrame()
+
+    df = chain_df.copy()
+    snap_str = str(
+        snapshot_date
+        or (
+            df["snapshot_date"].iloc[0]
+            if "snapshot_date" in df.columns and not df["snapshot_date"].dropna().empty
+            else "2026-11-29"
+        )
+    )
+
+    if spot_price is not None and float(spot_price) > 0:
+        spot = float(spot_price)
+    else:
+        spot = _infer_spot_price(df, proxy_symbol)
+
+    if "spot_price" not in df.columns:
+        df["spot_price"] = spot
+    else:
+        existing_spot = pd.to_numeric(df["spot_price"], errors="coerce")
+        df["spot_price"] = np.where(existing_spot.notna() & (existing_spot > 0), existing_spot, spot)
+
+    df["strike"] = pd.to_numeric(df.get("strike", np.nan), errors="coerce")
+    oi_col = "openInterest" if "openInterest" in df.columns else "open_interest"
+    df["oi_clean"] = pd.to_numeric(df.get(oi_col, 0.0), errors="coerce").fillna(0.0)
+    df["open_interest"] = df["oi_clean"]
+    df["volume"] = pd.to_numeric(df.get("volume", 0.0), errors="coerce").fillna(0.0)
+
+    iv_col = next(
+        (c for c in ("impliedVolatility", "implied_volatility", "iv") if c in df.columns),
+        None,
+    )
+    if iv_col is not None:
+        iv_series = pd.to_numeric(df[iv_col], errors="coerce")
+        if not iv_series.dropna().empty and float(iv_series.dropna().median()) > 3.0:
+            iv_series = iv_series / 100.0
+        df["iv_clean"] = iv_series.clip(lower=0.05, upper=2.50).fillna(0.22)
+    else:
+        df["iv_clean"] = 0.22
+
+    if "dte" in df.columns:
+        dte_series = pd.to_numeric(df["dte"], errors="coerce")
+    else:
+        exp_col = "expiry" if "expiry" in df.columns else ("expiration" if "expiration" in df.columns else None)
+        if exp_col is not None:
+            ref_dt = pd.to_datetime(snap_str, errors="coerce")
+            if pd.isna(ref_dt):
+                ref_dt = pd.Timestamp.now(tz=timezone.utc).tz_localize(None)
+            exp_dt = pd.to_datetime(df[exp_col], errors="coerce")
+            dte_series = (exp_dt - ref_dt).dt.days
+        else:
+            dte_series = pd.Series(21.0, index=df.index)
+
+    df["dte"] = dte_series.fillna(21.0).clip(lower=1.0)
+    t_years = df["dte"] / 365.0
+
+    if "gamma" in df.columns:
+        existing_gamma = pd.to_numeric(df["gamma"], errors="coerce")
+    else:
+        existing_gamma = pd.Series(np.nan, index=df.index)
+
+    computed_gamma = pd.Series(
+        [
+            _bs_gamma(float(s), float(k), float(t), float(v), risk_free_rate)
+            if (pd.notna(s) and s > 0 and pd.notna(k) and k > 0 and pd.notna(t) and t > 0)
+            else 0.0
+            for s, k, t, v in zip(df["spot_price"], df["strike"], t_years, df["iv_clean"])
+        ],
+        index=df.index,
+    )
+    df["gamma"] = np.where(
+        existing_gamma.notna() & (existing_gamma > 0),
+        existing_gamma,
+        computed_gamma,
+    )
+
+    opt_type = df.get("option_type", pd.Series("", index=df.index)).astype(str).str.upper().str.strip()
+    is_call = opt_type.isin({"CALL", "C"})
+    is_put = opt_type.isin({"PUT", "P"})
+
+    # Dollar GEX per 1% move: Gamma * OI * 100 * Spot^2 * 0.01 (Calls = +GEX, Puts = -GEX)
+    raw_gex_1pct = df["gamma"] * df["oi_clean"] * 100.0 * (df["spot_price"] ** 2) * 0.01
+    df["call_gex"] = np.where(is_call, raw_gex_1pct, 0.0)
+    df["put_gex"] = np.where(is_put, -raw_gex_1pct, 0.0)
+    df["signed_gex"] = df["call_gex"] + df["put_gex"]
+    df["snapshot_date"] = snap_str
+    return df
+
+
+def aggregate_strike_gex(
+    enriched_df: pd.DataFrame,
+    proxy_symbol: str = "GLD",
+    snapshot_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    Aggregates contract-level enriched rows into a strike-level GEX and OI DataFrame.
+    """
+    if enriched_df is None or enriched_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "strike",
+                "call_oi",
+                "put_oi",
+                "total_oi",
+                "call_gex",
+                "put_gex",
+                "net_gex",
+                "spot_price",
+                "proxy_spot",
+                "snapshot_date",
+            ]
+        )
+
+    df = enriched_df.copy()
+    snap_str = str(
+        snapshot_date
+        or (
+            df["snapshot_date"].iloc[0]
+            if "snapshot_date" in df.columns and not df["snapshot_date"].dropna().empty
+            else "2026-11-29"
+        )
+    )
+    spot = _infer_spot_price(df, proxy_symbol)
+
+    if "signed_gex" not in df.columns:
+        df = enrich_chain_df(df, spot_price=spot, snapshot_date=snap_str, proxy_symbol=proxy_symbol)
+
+    df["strike"] = pd.to_numeric(df.get("strike", np.nan), errors="coerce")
+    oi_col = (
+        "open_interest"
+        if "open_interest" in df.columns
+        else ("openInterest" if "openInterest" in df.columns else None)
+    )
+    oi_series = pd.to_numeric(df[oi_col], errors="coerce").fillna(0.0) if oi_col else pd.Series(0.0, index=df.index)
+
+    opt_type = df.get("option_type", pd.Series("", index=df.index)).astype(str).str.upper().str.strip()
+    is_call = opt_type.isin({"CALL", "C"})
+    is_put = opt_type.isin({"PUT", "P"})
+
+    df["_call_oi"] = np.where(is_call, oi_series, 0.0)
+    df["_put_oi"] = np.where(is_put, oi_series, 0.0)
+    df["_call_gex"] = pd.to_numeric(df.get("call_gex", 0.0), errors="coerce").fillna(0.0)
+    df["_put_gex"] = pd.to_numeric(df.get("put_gex", 0.0), errors="coerce").fillna(0.0)
+    df["_net_gex"] = pd.to_numeric(df.get("signed_gex", df.get("net_gex", 0.0)), errors="coerce").fillna(0.0)
+
+    valid = df[df["strike"].notna() & (df["strike"] > 0)]
+    if valid.empty:
+        return pd.DataFrame()
+
+    grouped = (
+        valid.groupby("strike", as_index=False)
+        .agg(
+            call_oi=("_call_oi", "sum"),
+            put_oi=("_put_oi", "sum"),
+            call_gex=("_call_gex", "sum"),
+            put_gex=("_put_gex", "sum"),
+            net_gex=("_net_gex", "sum"),
+        )
+        .sort_values("strike")
+        .reset_index(drop=True)
+    )
+
+    grouped["call_oi"] = grouped["call_oi"].round().astype(int)
+    grouped["put_oi"] = grouped["put_oi"].round().astype(int)
+    grouped["total_oi"] = grouped["call_oi"] + grouped["put_oi"]
+    grouped["spot_price"] = float(spot)
+    grouped["proxy_spot"] = float(spot)
+    grouped["snapshot_date"] = snap_str
+    return grouped
+
+
+def enrich_contracts_to_strike_gex(
+    contracts_df: pd.DataFrame,
+    proxy_symbol: str,
+    snapshot_date: str,
+    risk_free_rate: float = 0.045,
+) -> pd.DataFrame:
+    """Enriches raw contracts and aggregates them into strike-level GEX."""
+    if contracts_df is None or contracts_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "strike",
+                "call_oi",
+                "put_oi",
+                "total_oi",
+                "call_gex",
+                "put_gex",
+                "net_gex",
+                "spot_price",
+                "proxy_spot",
+                "snapshot_date",
+            ]
+        )
+    enriched = enrich_chain_df(
+        chain_df=contracts_df,
+        spot_price=None,
+        snapshot_date=snapshot_date,
+        proxy_symbol=proxy_symbol,
+        risk_free_rate=risk_free_rate,
+    )
+    return aggregate_strike_gex(
+        enriched_df=enriched,
+        proxy_symbol=proxy_symbol,
+        snapshot_date=snapshot_date,
+    )
+
+
+def _save_strike_gex_parquet(strike_gex: pd.DataFrame, snapshot_date: str, target_symbol: str) -> None:
+    """Writes partitioned strike_gex.parquet under data/processed/gex_profiles/."""
+    if strike_gex.empty:
+        return
+    out_dir = GEX_PROFILES_DIR / f"snapshot_date={snapshot_date}" / f"symbol={target_symbol}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    strike_gex.to_parquet(out_dir / "strike_gex.parquet", index=False)
+
+
+def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str, pd.DataFrame]:
+    """
+    Reads `raw_option_chains` from DuckDB (falling back to the most recent snapshot
+    with positive OI if the latest snapshot has 0 OI) and returns `{target_symbol: strike_gex_df}`.
+    """
+    if not db_path.exists():
+        raise FileNotFoundError(f"DuckDB database not found at {db_path}")
+
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "raw_option_chains" not in tables:
+            raise FileNotFoundError("Table `raw_option_chains` not found in DuckDB.")
+
+        results: dict[str, pd.DataFrame] = {}
+        for target_symbol, cfg in SWING_INSTRUMENTS.items():
+            proxy_symbol = _get_proxy_symbol(target_symbol, cfg)
+            candidates = _symbol_candidates(target_symbol, proxy_symbol)
+            placeholders = ", ".join(["?"] * len(candidates))
+
+            latest_row = con.execute(
+                f"""
+                SELECT MAX(CAST(snapshot_date AS VARCHAR))
+                FROM raw_option_chains
+                WHERE symbol IN ({placeholders})
+                """,
+                candidates,
+            ).fetchone()
+            latest_date = latest_row[0] if latest_row and latest_row[0] else None
+            if not latest_date:
+                continue
+
+            eff_date, contracts_df = resolve_non_zero_oi_snapshot(
+                con=con,
+                symbols=candidates,
+                latest_snapshot_date=str(latest_date),
+            )
+            strike_gex = enrich_contracts_to_strike_gex(
+                contracts_df=contracts_df,
+                proxy_symbol=proxy_symbol,
+                snapshot_date=eff_date,
+            )
+            _save_strike_gex_parquet(strike_gex, str(latest_date), target_symbol)
+            results[target_symbol] = strike_gex
+
+        return results
+    finally:
+        con.close()
+
+        

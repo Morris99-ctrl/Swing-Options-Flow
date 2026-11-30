@@ -1,0 +1,219 @@
+
+# Paper Trade Journal Management
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import pandas as pd
+import yfinance as yf
+
+from config.settings import SWING_INSTRUMENTS
+from signals.swing_levels import SwingLevelSummary
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+JOURNAL_CSV_PATH = BASE_DIR / "data" / "processed" / "paper_trade_journal.csv"
+SIGNAL_LOG_PATH = BASE_DIR / "data" / "processed" / "daily_swing_signals.jsonl"
+
+
+@dataclass
+class PaperTradeEntry:
+    trade_id: str
+    opened_at_utc: str
+    snapshot_date: str
+    target_symbol: str
+    proxy_symbol: str
+    direction: str                  # "LONG" or "SHORT"
+    entry_broker_price: float
+    stop_broker_price: float
+    target_broker_price: float
+    entry_proxy_price: float
+    position_units: float           # Calculated from account risk %, NOT signal conviction
+    risk_amount_usd: float
+    regime_at_entry: str
+    put_wall_broker: float
+    call_wall_broker: float
+    gamma_flip_broker: float | None
+    status: str = "OPEN"            # "OPEN" or "CLOSED"
+    exit_broker_price: float | None = None
+    closed_at_utc: str | None = None
+    realized_r: float | None = None
+    notes: str = ""
+
+
+def calculate_risk_position_size(
+    account_balance_usd: float,
+    risk_per_trade_pct: float,
+    entry_price: float,
+    stop_price: float,
+) -> tuple[float, float]:
+    """
+    Separate risk management rule: position size is determined strictly by
+    account equity, risk %, and stop distance—never boosted by a 'strong' flow signal.
+    """
+    risk_per_unit = abs(entry_price - stop_price)
+    if risk_per_unit <= 0 or account_balance_usd <= 0 or risk_per_trade_pct <= 0:
+        return 0.0, 0.0
+
+    risk_dollars = account_balance_usd * (risk_per_trade_pct / 100.0)
+    units = risk_dollars / risk_per_unit
+    return round(units, 4), round(risk_dollars, 2)
+
+
+def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNAL_LOG_PATH) -> None:
+    """Appends daily swing levels and regime state to JSONL for historical tracking."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    record = asdict(summary)
+    record["logged_at_utc"] = datetime.now(timezone.utc).isoformat()
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def open_paper_trade(
+    summary: SwingLevelSummary,
+    direction: str,
+    entry_broker_price: float,
+    stop_broker_price: float,
+    target_broker_price: float,
+    account_balance_usd: float = 10000.0,
+    risk_per_trade_pct: float = 1.0,
+    notes: str = "",
+    csv_path: Path = JOURNAL_CSV_PATH,
+) -> PaperTradeEntry:
+    """Records a new paper swing trade linked to the active options-flow regime."""
+    direction_norm = direction.upper().strip()
+    if direction_norm not in {"LONG", "SHORT"}:
+        raise ValueError("direction must be 'LONG' or 'SHORT'")
+
+    units, risk_usd = calculate_risk_position_size(
+        account_balance_usd=account_balance_usd,
+        risk_per_trade_pct=risk_per_trade_pct,
+        entry_price=entry_broker_price,
+        stop_price=stop_broker_price,
+    )
+
+    now_utc = datetime.now(timezone.utc)
+    trade = PaperTradeEntry(
+        trade_id=f"{summary.target_symbol}_{now_utc.strftime('%Y%m%d_%H%M%S')}",
+        opened_at_utc=now_utc.isoformat(),
+        snapshot_date=summary.snapshot_date,
+        target_symbol=summary.target_symbol,
+        proxy_symbol=summary.proxy_symbol,
+        direction=direction_norm,
+        entry_broker_price=float(entry_broker_price),
+        stop_broker_price=float(stop_broker_price),
+        target_broker_price=float(target_broker_price),
+        entry_proxy_price=float(summary.proxy_spot),
+        position_units=units,
+        risk_amount_usd=risk_usd,
+        regime_at_entry=summary.regime,
+        put_wall_broker=float(summary.put_wall_broker),
+        call_wall_broker=float(summary.call_wall_broker),
+        gamma_flip_broker=float(summary.gamma_flip_broker) if summary.gamma_flip_broker is not None else None,
+        status="OPEN",
+        notes=notes,
+    )
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    row_df = pd.DataFrame([asdict(trade)])
+    if csv_path.exists():
+        existing = pd.read_csv(csv_path)
+        combined = pd.concat([existing, row_df], ignore_index=True)
+    else:
+        combined = row_df
+
+    combined.to_csv(csv_path, index=False)
+    return trade
+
+
+def evaluate_open_trades_against_proxy(csv_path: Path = JOURNAL_CSV_PATH) -> pd.DataFrame:
+    """
+    Checks current proxy spot price and estimates mark-to-market R-multiple for open paper trades
+    without mutating closed trades.
+    """
+    if not csv_path.exists():
+        return pd.DataFrame()
+
+    df = pd.read_csv(csv_path)
+    if df.empty:
+        return df
+
+    mtm_r: list[float | None] = []
+    current_proxy_prices: list[float | None] = []
+
+    for _, row in df.iterrows():
+        sym = row["target_symbol"]
+        cfg = SWING_INSTRUMENTS.get(sym)
+        if not cfg:
+            mtm_r.append(None)
+            current_proxy_prices.append(None)
+            continue
+
+        hist = yf.Ticker(cfg.primary_proxy).history(period="2d", interval="1d")
+        if hist.empty or "Close" not in hist or hist["Close"].dropna().empty:
+            mtm_r.append(None)
+            current_proxy_prices.append(None)
+            continue
+
+        cur_proxy = float(hist["Close"].dropna().iloc[-1])
+        entry_proxy = float(row["entry_proxy_price"])
+        stop_broker = float(row["stop_broker_price"])
+        entry_broker = float(row["entry_broker_price"])
+
+        risk_dist = abs(entry_broker - stop_broker)
+        if risk_dist <= 0 or entry_proxy <= 0:
+            mtm_r.append(None)
+            current_proxy_prices.append(round(cur_proxy, 2))
+            continue
+
+        # Approximate move in broker points from proxy % return
+        proxy_ret = (cur_proxy - entry_proxy) / entry_proxy
+        est_broker_move = entry_broker * proxy_ret
+        signed_move = est_broker_move if row["direction"] == "LONG" else -est_broker_move
+
+        current_proxy_prices.append(round(cur_proxy, 2))
+        mtm_r.append(round(signed_move / risk_dist, 2))
+
+    df["current_proxy_price"] = current_proxy_prices
+    df["est_mtm_r"] = mtm_r
+    return df
+
+def close_paper_trade(
+    trade_id: str,
+    exit_broker_price: float,
+    csv_path: Path = JOURNAL_CSV_PATH,
+) -> bool:
+    """Closes an open paper trade and computes realized R-multiple."""
+    if not csv_path.exists():
+        return False
+
+    df = pd.read_csv(csv_path)
+    mask = df["trade_id"] == trade_id
+    if not mask.any():
+        return False
+
+    idx = df.index[mask][0]
+    direction = str(df.loc[idx, "direction"]).upper()
+    entry = float(df.loc[idx, "entry_broker_price"])
+    stop = float(df.loc[idx, "stop_broker_price"])
+    risk_per_unit = abs(entry - stop)
+
+    signed_move = (exit_broker_price - entry) if direction == "LONG" else (entry - exit_broker_price)
+    realized_r = round(signed_move / risk_per_unit, 2) if risk_per_unit > 0 else 0.0
+
+    df.loc[idx, "status"] = "CLOSED"
+    df.loc[idx, "exit_broker_price"] = float(exit_broker_price)
+    df.loc[idx, "closed_at_utc"] = datetime.now(timezone.utc).isoformat()
+    df.loc[idx, "realized_r"] = realized_r
+
+    df.to_csv(csv_path, index=False)
+    return True
+
+
+if __name__ == "__main__":
+    journal = evaluate_open_trades_against_proxy()
+    if journal.empty:
+        print("No paper trades logged yet. Use `open_paper_trade(...)` or import it in your workflow.")
+    else:
+        print(journal[["trade_id", "target_symbol", "direction", "status", "regime_at_entry", "est_mtm_r"]].to_string(index=False))
+
