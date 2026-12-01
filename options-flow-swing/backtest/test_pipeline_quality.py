@@ -451,6 +451,14 @@ def test_live_snapshot_validator_rejects_missing_source_timestamps_and_bad_spot(
     assert not report.is_valid
     assert any("spot prices" in error.lower() for error in report.errors)
 
+    mixed_timestamps = _valid_live_snapshot(now)
+    mixed_timestamps.loc[mixed_timestamps.index[0], "underlying_asof_utc"] = pd.Timestamp(
+        now + timedelta(hours=1)
+    )
+    report = validate_ingestion_snapshot(mixed_timestamps, now_utc=now)
+    assert not report.is_valid
+    assert any("future" in error.lower() for error in report.errors)
+
 
 def test_proxy_spot_fetch_has_no_synthetic_fallback():
     from ingest.chain_fetcher import _get_proxy_spot
