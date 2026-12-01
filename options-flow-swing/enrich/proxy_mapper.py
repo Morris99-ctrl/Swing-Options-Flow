@@ -18,7 +18,7 @@ def _latest_close(
 ) -> float | None:
     """Fetch a positive price only when its source bar timestamp is recent enough."""
     t = yf.Ticker(ticker)
-    now = pd.Timestamp(now_utc or datetime.now(timezone.utc))
+    now = pd.Timestamp(now_utc if now_utc is not None else datetime.now(timezone.utc))
     now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
 
     for period, interval in [("2d", "5m"), ("5d", "1h"), ("5d", "1d")]:
