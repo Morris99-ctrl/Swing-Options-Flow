@@ -719,3 +719,57 @@ def test_cme_csv_translation_requires_explicit_basis(tmp_path: Path):
     assert calibrated["xau_strike"].iloc[0] == pytest.approx(1990.0)
     assert calibrated["cme_gex_usd"].iloc[0] > 0
 
+def test_current_enrichment_refuses_prior_snapshot_when_latest_oi_is_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import enrich.greeks_and_gex as gex_mod
+
+    db_file = tmp_path / "legacy_fallback.duckdb"
+    now = pd.Timestamp.now(tz="UTC")
+    prior = _sample_raw_chain_df(oi_call=500, oi_put=900, spot=332.75)
+    prior["snapshot_date"] = "2026-12-01"
+    prior["underlying_asof_utc"] = now - pd.Timedelta(hours=2)
+    prior["chain_fetched_at_utc"] = now - pd.Timedelta(hours=1)
+    latest_zero = prior.copy()
+    latest_zero["snapshot_date"] = "2026-12-02"
+    latest_zero["openInterest"] = 0
+    latest_zero["underlying_asof_utc"] = now - pd.Timedelta(minutes=30)
+    latest_zero["chain_fetched_at_utc"] = now - pd.Timedelta(minutes=10)
+
+    monkeypatch.setattr(
+        gex_mod,
+        "SWING_INSTRUMENTS",
+        {"XAUUSD": {"primary_proxy": "GLD"}},
+    )
+
+    con = duckdb.connect(str(db_file))
+    try:
+        con.execute(
+            """
+            CREATE TABLE raw_option_chains (
+                snapshot_date VARCHAR,
+                symbol VARCHAR,
+                proxy_symbol VARCHAR,
+                option_type VARCHAR,
+                expiry VARCHAR,
+                strike DOUBLE,
+                spot_price DOUBLE,
+                openInterest DOUBLE,
+                volume DOUBLE,
+                impliedVolatility DOUBLE,
+                underlying_asof_utc TIMESTAMPTZ,
+                chain_fetched_at_utc TIMESTAMPTZ
+            )
+            """
+        )
+        con.register("prior_rows", prior)
+        con.register("latest_rows", latest_zero)
+        con.execute("INSERT INTO raw_option_chains SELECT * FROM prior_rows")
+        con.execute("INSERT INTO raw_option_chains SELECT * FROM latest_rows")
+    finally:
+        con.close()
+
+    with pytest.raises(DataQualityError, match="will not be substituted"):
+        gex_mod.run_enrichment_for_latest_snapshot(db_path=db_file)
+
