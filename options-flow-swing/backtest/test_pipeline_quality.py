@@ -560,3 +560,51 @@ def test_enrichment_refuses_synthetic_spot_iv_and_tenor_inputs():
     with pytest.raises(ValueError, match="Missing DTE/expiration"):
         enrich_chain_df(no_tenor, proxy_symbol="GLD")
 
+def test_proxy_spot_fetch_never_borrows_history_timestamp_for_fast_price():
+    from ingest.chain_fetcher import _get_proxy_spot
+
+    now = datetime.now(timezone.utc)
+
+    class FastPriceWithoutTimeTicker:
+        fast_info = {"last_price": 999.0}
+
+        def history(self, **kwargs):
+            return pd.DataFrame(
+                {"Close": [101.0]},
+                index=pd.DatetimeIndex([pd.Timestamp(now - timedelta(minutes=10))]),
+            )
+
+    price, source_time = _get_proxy_spot(
+        FastPriceWithoutTimeTicker(),
+        "GLD",
+        now_utc=now,
+    )
+    assert price == pytest.approx(101.0)
+    assert source_time == pd.Timestamp(now - timedelta(minutes=10))
+
+
+def test_proxy_spot_fetch_falls_back_to_fresh_history_when_fast_quote_is_stale():
+    from ingest.chain_fetcher import _get_proxy_spot
+
+    now = datetime.now(timezone.utc)
+
+    class StaleFastInfoTicker:
+        fast_info = {
+            "last_price": 999.0,
+            "last_trade_time": (now - timedelta(hours=120)).timestamp(),
+        }
+
+        def history(self, **kwargs):
+            return pd.DataFrame(
+                {"Close": [101.0]},
+                index=pd.DatetimeIndex([pd.Timestamp(now - timedelta(minutes=10))]),
+            )
+
+    price, source_time = _get_proxy_spot(
+        StaleFastInfoTicker(),
+        "GLD",
+        now_utc=now,
+    )
+    assert price == pytest.approx(101.0)
+    assert source_time == pd.Timestamp(now - timedelta(minutes=10))
+
