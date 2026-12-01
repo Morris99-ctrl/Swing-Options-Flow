@@ -61,62 +61,59 @@ def _get_proxy_spot(
     max_age_hours: float = MAX_UNDERLYING_AGE_HOURS,
 ) -> tuple[float, pd.Timestamp]:
     """
-    Fetch a real proxy price and its source timestamp.
+    Fetch a real proxy price and its own source timestamp.
 
-    There is deliberately no synthetic GLD/QQQ price fallback. Missing or stale
-    market data is a hard ingestion failure.
+    A price is never paired with a timestamp from a different provider response.
+    There is deliberately no synthetic GLD/QQQ price fallback.
     """
     current = pd.Timestamp(now_utc or datetime.now(timezone.utc))
     current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
 
-    fast_price: float | None = None
-    fast_timestamp: pd.Timestamp | None = None
+    candidates: list[tuple[float, pd.Timestamp, str]] = []
+
     try:
         fast = getattr(ticker, "fast_info", None)
         if fast is not None:
             raw_price = fast.get("lastPrice") or fast.get("last_price")
-            if raw_price is not None:
-                candidate = float(raw_price)
-                if np.isfinite(candidate) and candidate > 0:
-                    fast_price = candidate
             raw_time = fast.get("lastTradeTime") or fast.get("last_trade_time")
-            fast_timestamp = _to_utc_timestamp(raw_time)
+            if raw_price is not None:
+                candidate_price = float(raw_price)
+                candidate_time = _to_utc_timestamp(raw_time)
+                if np.isfinite(candidate_price) and candidate_price > 0 and candidate_time is not None:
+                    candidates.append((candidate_price, candidate_time, "fast_info"))
     except Exception:
-        # The daily-history fallback below is allowed, but fabricated prices are not.
-        fast_price = None
-        fast_timestamp = None
+        pass
 
-    history_price: float | None = None
-    history_timestamp: pd.Timestamp | None = None
     try:
         history = ticker.history(period="5d", interval="1d")
         if not history.empty and "Close" in history:
             closes = pd.to_numeric(history["Close"], errors="coerce").dropna()
             if not closes.empty:
-                candidate = float(closes.iloc[-1])
-                if np.isfinite(candidate) and candidate > 0:
-                    history_price = candidate
-                    history_timestamp = _to_utc_timestamp(closes.index[-1])
+                candidate_price = float(closes.iloc[-1])
+                candidate_time = _to_utc_timestamp(closes.index[-1])
+                if np.isfinite(candidate_price) and candidate_price > 0 and candidate_time is not None:
+                    candidates.append((candidate_price, candidate_time, "history"))
     except Exception:
-        history_price = None
-        history_timestamp = None
+        pass
 
-    spot = fast_price if fast_price is not None else history_price
-    source_timestamp = fast_timestamp or history_timestamp
-    if spot is None:
-        raise RuntimeError(f"No valid market price available for {proxy_symbol}; refusing synthetic fallback.")
-    if source_timestamp is None:
-        raise RuntimeError(f"No source timestamp available for {proxy_symbol}; refusing un timestamped price.")
+    stale_reasons: list[str] = []
+    for candidate_price, candidate_time, source in candidates:
+        age_hours = (current - candidate_time).total_seconds() / 3600.0
+        if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
+            stale_reasons.append(f"{source} timestamp is unexpectedly in the future")
+            continue
+        if age_hours > max_age_hours:
+            stale_reasons.append(f"{source} price is stale ({age_hours:.1f} hours old)")
+            continue
+        return float(candidate_price), candidate_time
 
-    age_hours = (current - source_timestamp).total_seconds() / 3600.0
-    if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
-        raise RuntimeError(f"{proxy_symbol} source timestamp is unexpectedly in the future.")
-    if age_hours > max_age_hours:
+    if stale_reasons:
         raise RuntimeError(
-            f"{proxy_symbol} price is stale ({age_hours:.1f} hours old; limit {max_age_hours:.1f})."
+            f"No fresh price available for {proxy_symbol}: {'; '.join(stale_reasons)}."
         )
-    return float(spot), source_timestamp
-
+    raise RuntimeError(
+        f"No valid timestamped market price available for {proxy_symbol}; refusing synthetic fallback."
+    )
 
 def _instrument_value(cfg: object, name: str, default: object) -> object:
     if isinstance(cfg, dict):
