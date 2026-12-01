@@ -367,19 +367,19 @@ def save_contracts_to_storage(
         if "target_symbol" in raw_columns:
             insert_columns.append("target_symbol")
             select_exprs.append("symbol AS target_symbol")
-        if "openInterest" in raw_columns and "open_interest" not in raw_columns:
+        if "openInterest" in raw_columns:
             insert_columns.append("openInterest")
             select_exprs.append("open_interest AS openInterest")
-        else:
+        if "open_interest" in raw_columns:
             insert_columns.append("open_interest")
             select_exprs.append("open_interest")
         if "volume" in raw_columns:
             insert_columns.append("volume")
             select_exprs.append("volume")
-        if "impliedVolatility" in raw_columns and "implied_volatility" not in raw_columns:
+        if "impliedVolatility" in raw_columns:
             insert_columns.append("impliedVolatility")
             select_exprs.append("implied_volatility AS impliedVolatility")
-        else:
+        if "implied_volatility" in raw_columns:
             insert_columns.append("implied_volatility")
             select_exprs.append("implied_volatility")
 
