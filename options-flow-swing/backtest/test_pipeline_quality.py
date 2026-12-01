@@ -469,7 +469,7 @@ def test_proxy_spot_fetch_has_no_synthetic_fallback():
         def history(self, **kwargs):
             return pd.DataFrame()
 
-    with pytest.raises(RuntimeError, match="No valid market price"):
+    with pytest.raises(RuntimeError, match="No valid timestamped market price"):
         _get_proxy_spot(EmptyTicker(), "GLD")
 
 
