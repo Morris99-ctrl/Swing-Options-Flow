@@ -28,7 +28,8 @@ The `phase-1/data-integrity` branch introduces fail-closed checks:
 - Legacy snapshots without source-time metadata are rejected for current profiles.
 - Incomplete ingestion or enrichment blocks the daily pipeline from producing alerts.
 - DuckDB replacement is transactional; Parquet writes use temporary files and atomic replacement.
-- XAUUSD calibration requires a broker spot override or an explicitly supplied GC-minus-XAU basis. A zero basis is not assumed.
+- XAUUSD calibration requires a broker spot override or an explicitly timestamped GC-minus-XAU basis. A zero basis is not assumed.
+- XAUUSD manual calibration uses only completed 5-minute GC futures bars, rejects bars more than five minutes old, and requires a UTC basis-observation time no more than 30 minutes old and within five minutes of the selected GC bar end.
 
 ### Important provider limitation
 
@@ -38,15 +39,16 @@ The default maximum age for underlying bars and chain downloads is 96 hours, wit
 
 ### XAUUSD basis configuration
 
-GC futures and XAUUSD spot are different instruments. For the scheduled EOD pipeline, configure a measured GC-minus-broker-XAUUSD basis in the environment:
+GC futures and XAUUSD spot are different instruments. For the scheduled EOD pipeline, configure both a measured GC-minus-broker-XAUUSD basis and the UTC timestamp when both prices were observed:
 
 PowerShell:
 ```powershell
-$env:PULSEFLOW_GC_XAU_BASIS = "15.00"
+$env:PULSEFLOW_GC_XAU_BASIS = "YOUR_MEASURED_BASIS"
+$env:PULSEFLOW_GC_XAU_BASIS_ASOF_UTC = "YYYY-MM-DDTHH:MM:SSZ"
 python run_daily_pipeline.py
 ```
 
-Replace `15.00` with the basis actually observed from your broker at calibration time. Do not copy this example value. Alternatively, the dashboard allows a broker spot override. If neither is supplied, XAUUSD broker-level calibration is intentionally blocked.
+Replace both placeholders with a paired broker/futures observation. Use a timezone-aware UTC timestamp and the candle-end time; an M1 candle stamped 18:07 EAT ends at 15:08:00Z. Do not copy example values. The configured basis must be no more than 30 minutes old and within five minutes of the selected completed GC bar-end time. XAUUSD calibration uses only completed 5-minute GC bars, rejects bars more than five minutes past completion, and does not fall back to hourly or daily futures prices. A stale or misaligned basis blocks XAUUSD level calculation. The dashboard accepts either a current broker spot override or a manual basis with its UTC observation time.
 
 ## Run locally
 
