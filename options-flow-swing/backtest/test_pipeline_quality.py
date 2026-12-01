@@ -1,12 +1,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import duckdb
 import pandas as pd
 import pytest
 
-from enrich.data_quality import DataQualityError, validate_option_chain_df, validate_strike_gex_df
+from enrich.data_quality import (
+    DataQualityError,
+    validate_ingestion_snapshot,
+    validate_option_chain_df,
+    validate_strike_gex_df,
+)
 from enrich.greeks_and_gex import (
     aggregate_strike_gex,
     enrich_chain_df,
@@ -276,8 +282,10 @@ def test_enrichment_run_manifest_audit_trail(tmp_path: Path):
     assert audit_df["status"].iloc[0] == "SUCCESS"
 
 
-def test_save_contracts_creates_option_contracts_table(tmp_path: Path):
-    from ingest.chain_fetcher import save_contracts_to_storage
+def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import ingest.chain_fetcher as chain_mod
+    save_contracts_to_storage = chain_mod.save_contracts_to_storage
+    monkeypatch.setattr(chain_mod, "RAW_CHAINS_DIR", tmp_path / "raw")
 
     db_file = tmp_path / "flow.duckdb"
     contracts = pd.DataFrame(
@@ -405,5 +413,150 @@ def test_swing_profile_builder_returns_weighted_gex(tmp_path: Path):
     )
     assert "swing_gex" in bundle.strike_df.columns
     assert bundle.strike_df["swing_gex"].notna().all()
-    
-        
+
+
+def _valid_live_snapshot(now: datetime) -> pd.DataFrame:
+    df = _sample_raw_chain_df()
+    df["bid"] = [2.0, 2.5]
+    df["ask"] = [2.2, 2.8]
+    df["underlying_asof_utc"] = pd.Timestamp(now - timedelta(hours=1))
+    df["chain_fetched_at_utc"] = pd.Timestamp(now - timedelta(minutes=1))
+    return df
+
+
+def test_live_snapshot_validator_accepts_fresh_timestamped_data_and_rejects_stale_data():
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    fresh = _valid_live_snapshot(now)
+    report = validate_ingestion_snapshot(fresh, now_utc=now)
+    assert report.is_valid, report.errors
+
+    stale = fresh.copy()
+    stale["underlying_asof_utc"] = pd.Timestamp(now - timedelta(hours=100))
+    report = validate_ingestion_snapshot(stale, now_utc=now)
+    assert not report.is_valid
+    assert any("stale" in error.lower() for error in report.errors)
+
+
+def test_live_snapshot_validator_rejects_missing_source_timestamps_and_bad_spot():
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    missing_time = _sample_raw_chain_df()
+    missing_time["chain_fetched_at_utc"] = pd.Timestamp(now)
+    report = validate_ingestion_snapshot(missing_time, now_utc=now)
+    assert not report.is_valid
+    assert any("underlying market timestamp" in error.lower() for error in report.errors)
+
+    invalid_spot = _valid_live_snapshot(now)
+    invalid_spot["spot_price"] = 0.0
+    report = validate_ingestion_snapshot(invalid_spot, now_utc=now)
+    assert not report.is_valid
+    assert any("spot prices" in error.lower() for error in report.errors)
+
+
+def test_proxy_spot_fetch_has_no_synthetic_fallback():
+    from ingest.chain_fetcher import _get_proxy_spot
+
+    class EmptyTicker:
+        fast_info = {}
+
+        def history(self, **kwargs):
+            return pd.DataFrame()
+
+    with pytest.raises(RuntimeError, match="No valid market price"):
+        _get_proxy_spot(EmptyTicker(), "GLD")
+
+
+def test_proxy_spot_fetch_rejects_stale_fast_info():
+    from ingest.chain_fetcher import _get_proxy_spot
+
+    now = datetime.now(timezone.utc)
+
+    class StaleTicker:
+        fast_info = {
+            "last_price": 100.0,
+            "last_trade_time": (now - timedelta(hours=100)).timestamp(),
+        }
+
+        def history(self, **kwargs):
+            return pd.DataFrame()
+
+    with pytest.raises(RuntimeError, match="stale"):
+        _get_proxy_spot(StaleTicker(), "GLD", now_utc=now)
+
+
+def test_fetch_proxy_chain_enforces_dte_and_strike_filters(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    import ingest.chain_fetcher as chain_mod
+
+    today = datetime.now(timezone.utc).date()
+    now = datetime.now(timezone.utc)
+    eligible_expiry = (today + timedelta(days=14)).isoformat()
+    too_soon_expiry = (today + timedelta(days=1)).isoformat()
+    too_late_expiry = (today + timedelta(days=70)).isoformat()
+
+    class FakeTicker:
+        fast_info = {"last_price": 100.0, "last_trade_time": now.timestamp()}
+        options = [too_soon_expiry, eligible_expiry, too_late_expiry]
+
+        def history(self, **kwargs):
+            return pd.DataFrame()
+
+        def option_chain(self, expiry):
+            rows = []
+            for strike in (80.0, 100.0, 110.0, 120.0):
+                rows.append(
+                    {
+                        "contractSymbol": f"TEST-{expiry}-{strike}",
+                        "strike": strike,
+                        "lastTradeDate": now,
+                        "lastPrice": 2.0,
+                        "bid": 1.9,
+                        "ask": 2.1,
+                        "volume": 100,
+                        "openInterest": 500,
+                        "impliedVolatility": 0.25,
+                        "currency": "USD",
+                    }
+                )
+            return SimpleNamespace(calls=pd.DataFrame(rows), puts=pd.DataFrame(rows))
+
+    monkeypatch.setattr(chain_mod.yf, "Ticker", lambda symbol: FakeTicker())
+    monkeypatch.setattr(
+        chain_mod,
+        "SWING_INSTRUMENTS",
+        {
+            "TEST": {
+                "primary_proxy": "TEST",
+                "min_dte": 5,
+                "max_dte": 30,
+                "strike_range_pct": 0.10,
+            }
+        },
+    )
+
+    result = chain_mod.fetch_proxy_chain(
+        proxy_symbol="TEST",
+        target_symbol="TEST",
+        snapshot_date=today.isoformat(),
+    )
+    assert set(result["expiration"]) == {eligible_expiry}
+    assert set(result["strike"]) == {100.0, 110.0}
+    assert result["underlying_asof_utc"].notna().all()
+    assert result["chain_fetched_at_utc"].notna().all()
+    assert result["quote_is_valid"].all()
+
+
+def test_enrichment_refuses_synthetic_spot_iv_and_tenor_inputs():
+    from enrich.greeks_and_gex import enrich_chain_df
+
+    no_spot = _sample_raw_chain_df().drop(columns=["spot_price"])
+    with pytest.raises(ValueError, match="Missing valid underlying spot"):
+        enrich_chain_df(no_spot, proxy_symbol="GLD")
+
+    no_iv = _sample_raw_chain_df().drop(columns=["impliedVolatility"])
+    with pytest.raises(ValueError, match="neither valid implied volatility"):
+        enrich_chain_df(no_iv, proxy_symbol="GLD")
+
+    no_tenor = _sample_raw_chain_df().drop(columns=["expiry"])
+    with pytest.raises(ValueError, match="Missing DTE/expiration"):
+        enrich_chain_df(no_tenor, proxy_symbol="GLD")
+
