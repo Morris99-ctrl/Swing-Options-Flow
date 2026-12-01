@@ -50,14 +50,17 @@ Do not use old profiles as a workaround when the fresh-data checks fail.
 
 ## 4. Configure XAUUSD calibration
 
-GC futures are not XAUUSD spot. For the EOD pipeline, set `PULSEFLOW_GC_XAU_BASIS` to a basis measured from the actual GC futures reference and your broker's XAUUSD price:
+GC futures are not XAUUSD spot. For the EOD pipeline, set both the measured GC-minus-broker-XAUUSD basis and its observation timestamp:
 
 ```powershell
 $env:PULSEFLOW_GC_XAU_BASIS = "YOUR_MEASURED_BASIS"
+$env:PULSEFLOW_GC_XAU_BASIS_ASOF_UTC = "YYYY-MM-DDTHH:MM:SSZ"
 python run_daily_pipeline.py
 ```
 
-The example is a placeholder, not a recommended value. Do not set the basis to zero unless you have independently measured and verified it. In the dashboard, you can instead enter a current broker XAUUSD spot override.
+Replace both placeholders with a paired observation from your broker and the same GC futures reference. The timestamp must be timezone-aware UTC. Use the candle-end time, not the candle-start label; for an M1 candle stamped 18:07 EAT, the end time is 15:08:00Z. Do not copy example values or set a zero basis without measurement.
+
+XAUUSD calibration now uses only the latest completed 5-minute GC futures bar. Yahoo timestamps label the bar start, so PulseFlow adds five minutes to determine when the candle completed, excludes any in-progress candle, and rejects a completed bar more than 5 minutes old. There is no hourly/daily fallback for XAUUSD calibration. The manual basis must be no more than 30 minutes old and its observation time must be within 5 minutes of the selected GC bar-end timestamp. A stale or misaligned basis fails closed. In the dashboard, use the broker spot override for direct alignment, or supply both the manual basis and its UTC observation time.
 
 ## 5. Understand the timestamp fields
 
