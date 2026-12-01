@@ -216,12 +216,39 @@ def validate_ingestion_snapshot(
                 f"minimum required is {min_oi_iv_coverage:.1%}."
             )
 
-    if {"bid", "ask"}.issubset(df.columns):
+    positive_oi = oi.clip(lower=0.0).fillna(0.0) > 0
+    if not {"bid", "ask"}.issubset(df.columns):
+        errors.append("Missing bid/ask fields; option quote shape cannot be validated.")
+    else:
         bid = _numeric_series(df, "bid", np.nan)
         ask = _numeric_series(df, "ask", np.nan)
-        invalid_quotes = bid.notna() & ask.notna() & ((bid < 0) | (ask <= 0) | (ask < bid))
-        if invalid_quotes.any():
-            warnings.append(f"{int(invalid_quotes.sum())} contracts have invalid/crossed bid-ask quotes.")
+        mid = (bid + ask) / 2.0
+        valid_quotes = (
+            bid.notna()
+            & ask.notna()
+            & np.isfinite(bid)
+            & np.isfinite(ask)
+            & (bid >= 0)
+            & (ask > 0)
+            & (ask >= bid)
+            & (mid > 0)
+        )
+        invalid_quote_count = int((~valid_quotes).sum())
+        if invalid_quote_count:
+            warnings.append(f"{invalid_quote_count} contracts have missing or invalid bid-ask quotes.")
+        if total_oi > 0:
+            quoted_oi = float(oi[positive_oi & valid_quotes].clip(lower=0.0).sum())
+            quote_coverage = quoted_oi / total_oi
+            if quote_coverage < 0.50:
+                errors.append(
+                    f"Only {quote_coverage:.1%} of open interest has a valid bid-ask quote; "
+                    "minimum required is 50.0%."
+                )
+            elif quote_coverage < 0.80:
+                warnings.append(
+                    f"Only {quote_coverage:.1%} of open interest has a valid bid-ask quote; "
+                    "review quote quality before interpreting the surface."
+                )
 
     is_valid = not errors
     return DataQualityReport(
