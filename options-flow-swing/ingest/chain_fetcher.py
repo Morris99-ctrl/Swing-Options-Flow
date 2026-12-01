@@ -249,7 +249,6 @@ def fetch_proxy_chain(
         & (combined["ask"] > 0)
         & (combined["ask"] >= combined["bid"])
         & (mid > 0)
-        & combined["last_trade_date_utc"].notna()
     )
     combined["quote_is_valid"] = valid_quote.astype(bool)
     combined["relative_spread_pct"] = np.where(
