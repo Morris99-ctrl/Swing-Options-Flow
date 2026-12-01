@@ -23,7 +23,8 @@ from backtest.paper_journal import (
     open_paper_trade,
 )
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
-from config.settings import SWING_INSTRUMENTS
+from config.settings import MAX_CHAIN_AGE_HOURS, MAX_UNDERLYING_AGE_HOURS, SWING_INSTRUMENTS
+from enrich.data_quality import DataQualityError
 from enrich.gold_flow_enrichment import SkewRegime
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from enrich.swing_profile_builder import build_enriched_strike_profile
@@ -774,33 +775,32 @@ with st.sidebar:
             step=0.5,
         )
 
-    fallback_basis = 0.0
+    fallback_basis: float | None = None
     if selected_symbol == "XAUUSD" and not use_override:
-        basis_snap = load_gold_basis(float(st.session_state["xau_gc_basis_val"]))
+        basis_snap = load_gold_basis(None)
         gc_str = f"{basis_snap.gc_front_price:,.2f}" if basis_snap.gc_front_price is not None else "N/A"
         gld_str = f"{basis_snap.gld_price:,.2f}" if basis_snap.gld_price is not None else "N/A"
-        st.caption(f"Live Ref — `GC=F`: **{gc_str}** | `GLD`: **{gld_str}**")
+        st.caption(f"Fresh reference closes — `GC=F`: **{gc_str}** | `GLD`: **{gld_str}**")
+        if basis_snap.gc_asof_utc:
+            st.caption(f"GC bar as-of: `{basis_snap.gc_asof_utc}`")
+        if basis_snap.gld_asof_utc:
+            st.caption(f"GLD bar as-of: `{basis_snap.gld_asof_utc}`")
 
-        col_b1, col_b2 = st.columns([2, 1])
-        live_basis_est = (
-            round(basis_snap.gc_front_price - basis_snap.xau_spot_est, 2)
-            if (basis_snap.gc_front_price is not None and basis_snap.xau_spot_est > 0)
-            else 0.0
+        st.warning(
+            "GC futures are not XAUUSD spot. PulseFlow will not assume a zero basis "
+            "or infer spot gold from GLD."
         )
-        if col_b1.button("📐 Sync GC-XAU Basis", use_container_width=True):
-            st.session_state["xau_gc_basis_val"] = float(live_basis_est)
-            st.rerun()
-        if col_b2.button("↺ 0", use_container_width=True):
-            st.session_state["xau_gc_basis_val"] = 0.0
-            st.rerun()
-
-        fallback_basis = st.number_input(
-            "GC Futures - XAU Spot Basis ($)",
-            value=float(st.session_state["xau_gc_basis_val"]),
-            step=0.5,
-            help="If your broker XAUUSD is $15 below GC futures, enter 15.0.",
-        )
-        st.session_state["xau_gc_basis_val"] = float(fallback_basis)
+        use_manual_basis = st.checkbox("I have verified a manual GC − XAUUSD basis", value=False)
+        if use_manual_basis:
+            fallback_basis = st.number_input(
+                "GC Futures − Broker XAUUSD Basis ($)",
+                value=float(st.session_state["xau_gc_basis_val"]),
+                step=0.5,
+                help="Enter the observed GC futures price minus your broker's XAUUSD spot price.",
+            )
+            st.session_state["xau_gc_basis_val"] = float(fallback_basis)
+        else:
+            st.info("Supply a broker spot override above or explicitly enable a verified manual basis.")
 
     st.divider()
     st.subheader("⚡ GEX & Alert Settings")
@@ -822,10 +822,10 @@ def load_enriched_profiles() -> dict[str, pd.DataFrame]:
 
 
 @st.cache_data(ttl=300)
-def load_gold_basis(manual_basis: float) -> object:
+def load_gold_basis(manual_basis: float | None) -> object:
     return get_live_gold_basis(
         broker_xau_spot=None,
-        manual_gc_minus_xau_basis=manual_basis or None,
+        manual_gc_minus_xau_basis=manual_basis,
     )
 
 
@@ -834,7 +834,7 @@ def load_swing_summary(
     strike_gex: pd.DataFrame,
     target_symbol: str,
     broker_override_val: float | None,
-    fallback_basis: float,
+    fallback_basis: float | None,
 ) -> SwingLevelSummary:
     return compute_swing_levels(
         strike_gex=strike_gex,
@@ -891,18 +891,78 @@ try:
 except FileNotFoundError:
     st.warning("No snapshots found yet. Click **Refresh Option Chains** in the sidebar to ingest your first dataset.")
     st.stop()
+except DataQualityError as exc:
+    st.error("Existing market data failed the Phase 1 trust gate and cannot be used for current levels.")
+    st.code(str(exc))
+    st.info("Refresh both option chains to write snapshots with source timestamps and required quality metadata.")
+    st.stop()
 
 if selected_symbol not in profiles or profiles[selected_symbol].empty:
-    st.error(f"No enriched data available for {selected_symbol}. Try refreshing chains.")
+    st.error(
+        f"No trusted, fresh enriched data is available for {selected_symbol}. "
+        "Refresh the option chains; stale or legacy profiles are intentionally blocked."
+    )
     st.stop()
 
 strike_gex = profiles[selected_symbol].copy()
-summary = load_swing_summary(
-    strike_gex,
-    selected_symbol,
-    broker_override_val,
-    fallback_basis,
+required_source_columns = {"underlying_asof_utc", "chain_fetched_at_utc"}
+missing_source_columns = sorted(required_source_columns - set(strike_gex.columns))
+if missing_source_columns:
+    st.error(
+        "This saved profile predates Phase 1 source-time tracking and cannot be treated as current. "
+        f"Missing fields: {missing_source_columns}"
+    )
+    st.info("Refresh option chains to create a timestamped profile.")
+    st.stop()
+
+underlying_times = pd.to_datetime(strike_gex["underlying_asof_utc"], errors="coerce", utc=True).dropna()
+chain_fetch_times = pd.to_datetime(strike_gex["chain_fetched_at_utc"], errors="coerce", utc=True).dropna()
+if underlying_times.empty or chain_fetch_times.empty:
+    st.error("The saved profile has missing or invalid source timestamps. Signals are blocked.")
+    st.stop()
+
+now_utc = pd.Timestamp.now(tz="UTC")
+underlying_age_hours = (now_utc - underlying_times.min()).total_seconds() / 3600.0
+chain_fetch_age_hours = (now_utc - chain_fetch_times.min()).total_seconds() / 3600.0
+future_skew_hours = MAX_UNDERLYING_AGE_HOURS / 1000.0
+if (
+    underlying_age_hours < -future_skew_hours
+    or chain_fetch_age_hours < -future_skew_hours
+    or underlying_age_hours > MAX_UNDERLYING_AGE_HOURS
+    or chain_fetch_age_hours > MAX_CHAIN_AGE_HOURS
+):
+    st.error(
+        "This profile is outside the accepted source-time window. "
+        f"Underlying bar age: {underlying_age_hours:.1f}h; chain download age: {chain_fetch_age_hours:.1f}h."
+    )
+    st.info("Refresh market data before using the dashboard.")
+    st.stop()
+
+st.caption(
+    f"Validated profile · underlying bar age {underlying_age_hours:.1f}h · "
+    f"option-chain download age {chain_fetch_age_hours:.1f}h · "
+    f"underlying as-of {underlying_times.min().isoformat()}"
 )
+st.info(
+    "Provider limitation: Yahoo Finance does not supply a reliable per-contract bid/ask update timestamp here. "
+    "The chain timestamp records when PulseFlow downloaded the response, not when every option quote last changed; "
+    "LastTradeDate is a last-trade time, not a quote-update time."
+)
+
+try:
+    summary = load_swing_summary(
+        strike_gex,
+        selected_symbol,
+        broker_override_val,
+        fallback_basis,
+    )
+except (RuntimeError, ValueError) as exc:
+    st.error(f"Broker-level calibration is unavailable: {exc}")
+    st.info(
+        "For XAUUSD, enter a broker spot override or explicitly enable a verified manual GC − XAUUSD basis. "
+        "Do not assume the basis is zero."
+    )
+    st.stop()
 
 strike_gex["broker_level"] = (strike_gex["strike"] * summary.conversion_ratio).round(2)
 
