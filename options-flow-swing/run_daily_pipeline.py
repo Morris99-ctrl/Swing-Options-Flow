@@ -13,7 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from backtest.paper_journal import evaluate_open_trades_against_proxy, log_daily_signal_snapshot
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
-from config.settings import SWING_INSTRUMENTS
+from config.settings import MANUAL_GC_XAU_BASIS, SWING_INSTRUMENTS
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from ingest.chain_fetcher import ingest_all_swing_chains
 from signals.alerts import (
@@ -84,7 +84,11 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     summaries = {}
     for symbol in sorted(expected_symbols):
         try:
-            summaries[symbol] = compute_swing_levels(profiles[symbol], symbol)
+            summaries[symbol] = compute_swing_levels(
+                profiles[symbol],
+                symbol,
+                fallback_gold_basis=MANUAL_GC_XAU_BASIS,
+            )
         except Exception:
             log.exception("[%s] Level calculation failed; refusing the entire alert batch.", symbol)
             return False
