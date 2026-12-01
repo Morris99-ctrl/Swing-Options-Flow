@@ -7,17 +7,38 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from config.settings import MAX_FUTURE_TIMESTAMP_SKEW_MINUTES, MAX_UNDERLYING_AGE_HOURS
 
-def _latest_close(ticker: str) -> float | None:
-    """Fetch most recent valid close using intraday first, then daily fallback."""
+
+def _latest_close(
+    ticker: str,
+    *,
+    now_utc: datetime | None = None,
+    max_age_hours: float = MAX_UNDERLYING_AGE_HOURS,
+) -> float | None:
+    """Fetch a positive price only when its source bar timestamp is recent enough."""
     t = yf.Ticker(ticker)
+    now = pd.Timestamp(now_utc or datetime.now(timezone.utc))
+    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+
     for period, interval in [("2d", "5m"), ("5d", "1h"), ("5d", "1d")]:
         try:
             hist = t.history(period=period, interval=interval)
-            if not hist.empty and "Close" in hist:
-                closes = hist["Close"].dropna()
-                if not closes.empty:
-                    return float(closes.iloc[-1])
+            if hist.empty or "Close" not in hist:
+                continue
+            closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+            if closes.empty:
+                continue
+            price = float(closes.iloc[-1])
+            source_time = pd.to_datetime(closes.index[-1], errors="coerce", utc=True)
+            if not np.isfinite(price) or price <= 0 or pd.isna(source_time):
+                continue
+            age_hours = (now - source_time).total_seconds() / 3600.0
+            if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
+                continue
+            if age_hours > max_age_hours:
+                continue
+            return price
         except Exception:
             continue
     return None
@@ -81,6 +102,9 @@ def fetch_live_calibration(
         broker_spot = futures_price - fallback_gold_basis
     else:
         raise ValueError(f"Unsupported target symbol: {target_symbol}")
+
+    if not np.isfinite(broker_spot) or broker_spot <= 0 or not np.isfinite(proxy_spot) or proxy_spot <= 0:
+        raise RuntimeError(f"Invalid calibration prices for {target_symbol}/{proxy_symbol}.")
 
     ratio = broker_spot / proxy_spot
     futures_basis = (futures_price - broker_spot) if futures_price is not None else None
