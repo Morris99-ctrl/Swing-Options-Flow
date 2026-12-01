@@ -26,6 +26,10 @@ class EnrichmentRunRecord:
     spot_price: float | None
     status: str
     quality_warnings: list[str] = field(default_factory=list)
+    underlying_asof_utc: str | None = None
+    chain_fetched_at_utc: str | None = None
+    underlying_age_hours: float | None = None
+    chain_fetch_age_hours: float | None = None
 
 
 def build_enrichment_run_record(
@@ -59,9 +63,27 @@ def build_enrichment_run_record(
         else (eff_str != req_str)
     )
 
+    recorded_at = datetime.now(timezone.utc)
+    underlying_asof = None
+    chain_fetched_at = None
+    underlying_age_hours = None
+    chain_fetch_age_hours = None
+    if not is_empty and "underlying_asof_utc" in strike_gex.columns:
+        values = pd.to_datetime(strike_gex["underlying_asof_utc"], errors="coerce", utc=True).dropna()
+        if not values.empty:
+            source_time = values.min().to_pydatetime()
+            underlying_asof = source_time.isoformat()
+            underlying_age_hours = (recorded_at - source_time).total_seconds() / 3600.0
+    if not is_empty and "chain_fetched_at_utc" in strike_gex.columns:
+        values = pd.to_datetime(strike_gex["chain_fetched_at_utc"], errors="coerce", utc=True).dropna()
+        if not values.empty:
+            fetched_time = values.min().to_pydatetime()
+            chain_fetched_at = fetched_time.isoformat()
+            chain_fetch_age_hours = (recorded_at - fetched_time).total_seconds() / 3600.0
+
     return EnrichmentRunRecord(
         run_id=run_id or uuid.uuid4().hex,
-        recorded_at_utc=datetime.now(timezone.utc).isoformat(),
+        recorded_at_utc=recorded_at.isoformat(),
         target_symbol=target_symbol,
         proxy_symbol=proxy_symbol,
         requested_snapshot_date=req_str,
@@ -72,6 +94,10 @@ def build_enrichment_run_record(
         spot_price=spot_price,
         status="SUCCESS" if row_count > 0 else "EMPTY_OR_SKIPPED",
         quality_warnings=list(quality_warnings or []),
+        underlying_asof_utc=underlying_asof,
+        chain_fetched_at_utc=chain_fetched_at,
+        underlying_age_hours=underlying_age_hours,
+        chain_fetch_age_hours=chain_fetch_age_hours,
     )
 
 
