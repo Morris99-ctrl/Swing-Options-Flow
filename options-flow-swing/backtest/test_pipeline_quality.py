@@ -295,6 +295,7 @@ def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypat
     monkeypatch.setattr(chain_mod, "RAW_CHAINS_DIR", tmp_path / "raw")
 
     db_file = tmp_path / "flow.duckdb"
+    now = pd.Timestamp.now(tz="UTC")
     contracts = pd.DataFrame(
         [
             {
@@ -309,6 +310,10 @@ def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypat
                 "open_interest": 1200,
                 "volume": 400,
                 "implied_volatility": 0.24,
+                "bid": 2.0,
+                "ask": 2.2,
+                "underlying_asof_utc": now - pd.Timedelta(hours=1),
+                "chain_fetched_at_utc": now,
             }
         ]
     )
