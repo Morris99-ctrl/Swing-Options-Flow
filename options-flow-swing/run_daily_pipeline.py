@@ -13,7 +13,11 @@ if str(ROOT_DIR) not in sys.path:
 
 from backtest.paper_journal import evaluate_open_trades_against_proxy, log_daily_signal_snapshot
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
-from config.settings import MANUAL_GC_XAU_BASIS, SWING_INSTRUMENTS
+from config.settings import (
+    MANUAL_GC_XAU_BASIS,
+    MANUAL_GC_XAU_BASIS_ASOF_UTC,
+    SWING_INSTRUMENTS,
+)
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from ingest.chain_fetcher import ingest_all_swing_chains
 from signals.alerts import (
@@ -88,6 +92,7 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
                 profiles[symbol],
                 symbol,
                 fallback_gold_basis=MANUAL_GC_XAU_BASIS,
+                fallback_gold_basis_asof_utc=MANUAL_GC_XAU_BASIS_ASOF_UTC,
             )
         except Exception:
             log.exception("[%s] Level calculation failed; refusing the entire alert batch.", symbol)
@@ -96,6 +101,25 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     processing_failed = False
     for symbol, summary in summaries.items():
         try:
+            log.info(
+                "[%s] Calibration audit: method=%s broker_spot=%.2f proxy_spot=%.2f "
+                "ratio=%.6f futures_symbol=%s futures_price=%s futures_asof_utc=%s "
+                "futures_age_minutes=%s manual_gc_xau_basis=%s manual_basis_asof_utc=%s "
+                "manual_basis_age_minutes=%s calibrated_at_utc=%s",
+                symbol,
+                summary.calibration_method,
+                summary.broker_spot_est,
+                summary.proxy_spot,
+                summary.conversion_ratio,
+                summary.futures_symbol,
+                summary.futures_price,
+                summary.futures_asof_utc,
+                summary.futures_age_minutes,
+                summary.manual_gc_xau_basis,
+                summary.manual_basis_asof_utc,
+                summary.manual_basis_age_minutes,
+                summary.calibrated_at_utc,
+            )
             log_daily_signal_snapshot(summary)
 
             alerts = evaluate_swing_alerts(summary)
