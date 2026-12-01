@@ -22,7 +22,7 @@ import os
 import uuid
 
 import logging
-from enrich.data_quality import validate_option_chain_df, validate_strike_gex_df
+from enrich.data_quality import DataQualityError, validate_option_chain_df, validate_strike_gex_df
 
 logger = logging.getLogger(__name__)
 
@@ -421,12 +421,12 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
         required_metadata = {"underlying_asof_utc", "chain_fetched_at_utc"}
         missing_metadata = sorted(required_metadata - raw_columns)
         if missing_metadata:
-            logger.error(
-                "Refusing legacy/unverified option data: raw_option_chains lacks source timestamp columns %s. "
-                "Refresh chains to create timestamped snapshots.",
-                missing_metadata,
+            message = (
+                "Refusing legacy/unverified option data: raw_option_chains lacks source timestamp columns "
+                f"{missing_metadata}. Refresh option chains to create timestamped snapshots."
             )
-            return {}
+            logger.error(message)
+            raise DataQualityError(message)
 
         results: dict[str, pd.DataFrame] = {}
         for target_symbol, cfg in SWING_INSTRUMENTS.items():
@@ -484,6 +484,11 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 requested_snapshot_date=requested_date_str,
                 strict_quality=True,
             )
+            # Preserve the real source times through aggregation so the dashboard and
+            # audit manifest can show when the underlying bar was observed and when
+            # this option-chain response was downloaded.
+            strike_gex["underlying_asof_utc"] = underlying_times.min().isoformat()
+            strike_gex["chain_fetched_at_utc"] = chain_times.max().isoformat()
             _save_strike_gex_parquet(strike_gex, requested_date_str, target_symbol)
             results[target_symbol] = strike_gex
 
