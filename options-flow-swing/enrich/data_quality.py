@@ -183,17 +183,19 @@ def validate_ingestion_snapshot(
             errors.append(f"Missing or invalid {label} values.")
             continue
         oldest = values.min()
-        age_hours = (current - oldest).total_seconds() / 3600.0
-        if age_hours < -(max_future_timestamp_skew_minutes / 60.0):
-            errors.append(f"{label.capitalize()} is too far in the future.")
-        if column == "underlying_asof_utc" and age_hours > max_underlying_age_hours:
+        newest = values.max()
+        oldest_age_hours = (current - oldest).total_seconds() / 3600.0
+        newest_age_hours = (current - newest).total_seconds() / 3600.0
+        if newest_age_hours < -(max_future_timestamp_skew_minutes / 60.0):
+            errors.append(f"{label.capitalize()} contains a timestamp too far in the future.")
+        if column == "underlying_asof_utc" and oldest_age_hours > max_underlying_age_hours:
             errors.append(
-                f"Underlying market data is stale ({age_hours:.1f} hours old; "
+                f"Underlying market data is stale ({oldest_age_hours:.1f} hours old; "
                 f"limit {max_underlying_age_hours:.1f} hours)."
             )
-        if column == "chain_fetched_at_utc" and age_hours > max_underlying_age_hours:
+        if column == "chain_fetched_at_utc" and oldest_age_hours > max_underlying_age_hours:
             errors.append(
-                f"Option-chain snapshot is stale ({age_hours:.1f} hours old; "
+                f"Option-chain snapshot is stale ({oldest_age_hours:.1f} hours old; "
                 f"limit {max_underlying_age_hours:.1f} hours)."
             )
 
