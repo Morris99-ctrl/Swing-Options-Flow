@@ -20,27 +20,32 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
+      - name: Download repository archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          curl --fail --location --silent --show-error             --header "Accept: application/vnd.github+json"             --header "Authorization: Bearer ${GH_TOKEN}"             "https://api.github.com/repos/${REPOSITORY}/tarball/${REF_NAME}"             --output repository.tar.gz
+          mkdir repository
+          tar -xzf repository.tar.gz --strip-components=1 -C repository
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: options-flow-swing/requirements.txt
+          cache-dependency-path: repository/options-flow-swing/requirements.txt
 
       - name: Install project and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r options-flow-swing/requirements.txt pytest
+          python -m pip install -r repository/options-flow-swing/requirements.txt pytest
 
       - name: Compile Python modules
-        working-directory: options-flow-swing
+        working-directory: repository/options-flow-swing
         run: python -m compileall -q .
 
       - name: Run data-pipeline regression tests
-        working-directory: options-flow-swing
+        working-directory: repository/options-flow-swing
         run: python -m pytest backtest/test_pipeline_quality.py -q
