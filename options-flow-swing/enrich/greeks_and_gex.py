@@ -403,10 +403,9 @@ def _save_strike_gex_parquet(strike_gex: pd.DataFrame, snapshot_date: str, targe
 
 def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str, pd.DataFrame]:
     """
-    Reads `raw_option_chains` from DuckDB (falling back to the most recent snapshot
-    with positive OI if the latest snapshot has 0 OI), persists strike GEX Parquet
-    files atomically, appends a manifest audit record per symbol, and returns
-    `{target_symbol: strike_gex_df}`.
+    Reads the latest `raw_option_chains` snapshot from DuckDB. If that snapshot
+    has zero OI, stale timestamps, or missing source metadata, no prior snapshot is
+    substituted for current levels. Valid profiles are persisted and audited.
     """
     if not db_path.exists():
         raise FileNotFoundError(f"DuckDB database not found at {db_path}")
@@ -452,6 +451,11 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 symbols=candidates,
                 latest_snapshot_date=requested_date_str,
             )
+            if str(eff_date) != requested_date_str:
+                raise DataQualityError(
+                    f"[{target_symbol}] Latest snapshot {requested_date_str} has zero OI. "
+                    f"Prior snapshot {eff_date} will not be substituted for current levels; refresh the chain."
+                )
             if contracts_df.empty:
                 logger.error("[%s] No contracts available after OI snapshot resolution; refusing profile.", target_symbol)
                 continue
