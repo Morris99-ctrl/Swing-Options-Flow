@@ -23,7 +23,12 @@ from backtest.paper_journal import (
     open_paper_trade,
 )
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
-from config.settings import MAX_CHAIN_AGE_HOURS, MAX_UNDERLYING_AGE_HOURS, SWING_INSTRUMENTS
+from config.settings import (
+    MAX_CHAIN_AGE_HOURS,
+    MAX_FUTURE_TIMESTAMP_SKEW_MINUTES,
+    MAX_UNDERLYING_AGE_HOURS,
+    SWING_INSTRUMENTS,
+)
 from enrich.data_quality import DataQualityError
 from enrich.gold_flow_enrichment import SkewRegime
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
@@ -924,10 +929,12 @@ if underlying_times.empty or chain_fetch_times.empty:
 now_utc = pd.Timestamp.now(tz="UTC")
 underlying_age_hours = (now_utc - underlying_times.min()).total_seconds() / 3600.0
 chain_fetch_age_hours = (now_utc - chain_fetch_times.min()).total_seconds() / 3600.0
-future_skew_hours = MAX_UNDERLYING_AGE_HOURS / 1000.0
+future_skew_hours = MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0
+underlying_future_age_hours = (now_utc - underlying_times.max()).total_seconds() / 3600.0
+chain_future_age_hours = (now_utc - chain_fetch_times.max()).total_seconds() / 3600.0
 if (
-    underlying_age_hours < -future_skew_hours
-    or chain_fetch_age_hours < -future_skew_hours
+    underlying_future_age_hours < -future_skew_hours
+    or chain_future_age_hours < -future_skew_hours
     or underlying_age_hours > MAX_UNDERLYING_AGE_HOURS
     or chain_fetch_age_hours > MAX_CHAIN_AGE_HOURS
 ):
