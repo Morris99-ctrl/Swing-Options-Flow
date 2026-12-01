@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
-from config.settings import SWING_INSTRUMENTS
+from config.settings import MANUAL_GC_XAU_BASIS, SWING_INSTRUMENTS
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from enrich.proxy_mapper import fetch_live_calibration
 
@@ -149,7 +149,7 @@ def classify_call_wall_action(
 if __name__ == "__main__":
     profiles = run_enrichment_for_latest_snapshot()
     for sym, gex_df in profiles.items():
-        summary = compute_swing_levels(gex_df, sym)
+        summary = compute_swing_levels(gex_df, sym, fallback_gold_basis=MANUAL_GC_XAU_BASIS)
         print(f"\n=== {summary.target_symbol} ({summary.proxy_symbol}) | Snap: {summary.snapshot_date} ===")
         for k, v in asdict(summary).items():
             print(f"  {k}: {v}")
