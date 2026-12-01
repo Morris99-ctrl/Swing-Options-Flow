@@ -58,7 +58,7 @@ def compute_swing_levels(
     strike_gex: pd.DataFrame,
     target_symbol: str,
     broker_spot_override: float | None = None,
-    fallback_gold_basis: float = 0.0,
+    fallback_gold_basis: float | None = None,
 ) -> SwingLevelSummary:
     cfg = SWING_INSTRUMENTS[target_symbol]
     cal = fetch_live_calibration(
