@@ -168,7 +168,7 @@ def validate_ingestion_snapshot(
                 errors.append("Underlying spot price is inconsistent within the snapshot.")
             inferred_spot = float(spot.iloc[0])
 
-    current = pd.Timestamp(now_utc or datetime.now(timezone.utc))
+    current = pd.Timestamp(now_utc if now_utc is not None else datetime.now(timezone.utc))
     current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
 
     for column, label in (
