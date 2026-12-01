@@ -1,2 +1,0 @@
-trade_id,opened_at_utc,snapshot_date,target_symbol,proxy_symbol,direction,entry_broker_price,stop_broker_price,target_broker_price,entry_proxy_price,position_units,risk_amount_usd,regime_at_entry,put_wall_broker,call_wall_broker,gamma_flip_broker,status,exit_broker_price,closed_at_utc,realized_r,notes
-XAUUSD_20261130_081050,2026-11-30T08:10:50.124905+00:00,2026-11-29,XAUUSD,GLD,LONG,3681.7,3706.59,3872.56,332.75,4.0177,100.0,NEGATIVE_GAMMA (Trend / Expansion),3708.0,3874.03,3682.86,OPEN,,,,
