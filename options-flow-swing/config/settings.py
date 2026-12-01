@@ -1,3 +1,5 @@
+import os
+
 
 
 from pydantic import BaseModel, Field
@@ -44,3 +46,10 @@ DIVIDEND_YIELDS: dict[str, float] = {
 MAX_UNDERLYING_AGE_HOURS: float = 96.0
 MAX_CHAIN_AGE_HOURS: float = 96.0
 MAX_FUTURE_TIMESTAMP_SKEW_MINUTES: float = 5.0
+
+# Optional manual COMEX GC minus broker XAUUSD basis. Leave unset until measured
+# against the broker feed. A missing basis must block XAUUSD level calibration.
+_raw_gc_xau_basis = os.getenv("PULSEFLOW_GC_XAU_BASIS")
+MANUAL_GC_XAU_BASIS: float | None = (
+    float(_raw_gc_xau_basis) if _raw_gc_xau_basis not in (None, "") else None
+)
