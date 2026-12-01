@@ -30,6 +30,7 @@ class EnrichmentRunRecord:
     chain_fetched_at_utc: str | None = None
     underlying_age_hours: float | None = None
     chain_fetch_age_hours: float | None = None
+    quote_oi_coverage_pct: float | None = None
 
 
 def build_enrichment_run_record(
@@ -81,6 +82,12 @@ def build_enrichment_run_record(
             chain_fetched_at = fetched_time.isoformat()
             chain_fetch_age_hours = (recorded_at - fetched_time).total_seconds() / 3600.0
 
+    quote_coverage = None
+    if not is_empty and "quote_oi_coverage_pct" in strike_gex.columns:
+        values = pd.to_numeric(strike_gex["quote_oi_coverage_pct"], errors="coerce").dropna()
+        if not values.empty:
+            quote_coverage = float(values.iloc[0])
+
     return EnrichmentRunRecord(
         run_id=run_id or uuid.uuid4().hex,
         recorded_at_utc=recorded_at.isoformat(),
@@ -98,6 +105,7 @@ def build_enrichment_run_record(
         chain_fetched_at_utc=chain_fetched_at,
         underlying_age_hours=underlying_age_hours,
         chain_fetch_age_hours=chain_fetch_age_hours,
+        quote_oi_coverage_pct=quote_coverage,
     )
 
 
