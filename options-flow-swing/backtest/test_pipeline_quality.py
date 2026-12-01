@@ -319,7 +319,7 @@ def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypat
     )
 
     invalid_contracts = contracts.drop(columns=["underlying_asof_utc"])
-    with pytest.raises(DataQualityError, match="source timestamp"):
+    with pytest.raises(DataQualityError, match="underlying market timestamp"):
         save_contracts_to_storage(invalid_contracts, target_symbol="XAUUSD", db_path=db_file)
 
     save_contracts_to_storage(contracts, target_symbol="XAUUSD", db_path=db_file)
