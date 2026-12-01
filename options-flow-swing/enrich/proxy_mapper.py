@@ -75,7 +75,7 @@ def fetch_live_calibration(
     proxy_symbol: str,
     broker_spot_override: float | None = None,
     futures_symbol: str | None = None,
-    fallback_gold_basis: float = 0.0,
+    fallback_gold_basis: float | None = None,
 ) -> ProxyCalibration:
     """
     Pulls latest reference prices to compute exact ETF ratio and futures basis.
@@ -95,11 +95,17 @@ def fetch_live_calibration(
             raise RuntimeError("Failed to fetch ^NDX reference price")
         broker_spot = ndx_spot
     elif target_symbol == "XAUUSD":
-        # yfinance lacks a reliable spot XAU/USD ticker; use GC=F minus configured basis
-        # until your broker's XAU/USD quote is passed via broker_spot_override.
+        # GC futures are not spot. Never silently assume a zero basis.
         if futures_price is None:
-            raise RuntimeError("Failed to fetch GC=F futures price for XAUUSD calibration")
-        broker_spot = futures_price - fallback_gold_basis
+            raise RuntimeError("Failed to fetch a fresh GC=F futures reference for XAUUSD calibration.")
+        if fallback_gold_basis is None:
+            raise RuntimeError(
+                "XAUUSD calibration requires a broker spot override or an explicitly configured "
+                "PULSEFLOW_GC_XAU_BASIS manual GC-minus-spot basis."
+            )
+        if not np.isfinite(float(fallback_gold_basis)):
+            raise RuntimeError("Configured PULSEFLOW_GC_XAU_BASIS must be finite.")
+        broker_spot = futures_price - float(fallback_gold_basis)
     else:
         raise ValueError(f"Unsupported target symbol: {target_symbol}")
 
