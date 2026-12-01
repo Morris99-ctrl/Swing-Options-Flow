@@ -24,9 +24,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_SHA: ${{ github.sha }}
         run: |
-          curl --fail --location --silent --show-error             --header "Accept: application/vnd.github+json"             --header "Authorization: Bearer ${GH_TOKEN}"             "https://api.github.com/repos/${REPOSITORY}/tarball/${REF_NAME}"             --output repository.tar.gz
+          curl --fail --location --silent --show-error             --header "Accept: application/vnd.github+json"             --header "Authorization: Bearer ${GH_TOKEN}"             "https://api.github.com/repos/${REPOSITORY}/tarball/${REF_SHA}"             --output repository.tar.gz
           mkdir repository
           tar -xzf repository.tar.gz --strip-components=1 -C repository
 
