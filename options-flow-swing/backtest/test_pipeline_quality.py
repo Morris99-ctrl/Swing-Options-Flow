@@ -728,11 +728,11 @@ def test_current_enrichment_refuses_prior_snapshot_when_latest_oi_is_zero(
     db_file = tmp_path / "legacy_fallback.duckdb"
     now = pd.Timestamp.now(tz="UTC")
     prior = _sample_raw_chain_df(oi_call=500, oi_put=900, spot=332.75)
-    prior["snapshot_date"] = "2026-12-01"
+    prior["snapshot_date"] = "2026-11-30"
     prior["underlying_asof_utc"] = now - pd.Timedelta(hours=2)
     prior["chain_fetched_at_utc"] = now - pd.Timedelta(hours=1)
     latest_zero = prior.copy()
-    latest_zero["snapshot_date"] = "2026-12-02"
+    latest_zero["snapshot_date"] = "2026-12-01"
     latest_zero["openInterest"] = 0
     latest_zero["underlying_asof_utc"] = now - pd.Timedelta(minutes=30)
     latest_zero["chain_fetched_at_utc"] = now - pd.Timedelta(minutes=10)
