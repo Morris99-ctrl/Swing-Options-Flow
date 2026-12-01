@@ -484,11 +484,33 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 requested_snapshot_date=requested_date_str,
                 strict_quality=True,
             )
-            # Preserve the real source times through aggregation so the dashboard and
-            # audit manifest can show when the underlying bar was observed and when
-            # this option-chain response was downloaded.
+            # Preserve source times and quote coverage through aggregation for
+            # dashboard display and the enrichment audit trail.
             strike_gex["underlying_asof_utc"] = underlying_times.min().isoformat()
             strike_gex["chain_fetched_at_utc"] = chain_times.max().isoformat()
+
+            oi_values = pd.to_numeric(
+                contracts_df.get("open_interest", contracts_df.get("openInterest", 0.0)),
+                errors="coerce",
+            ).fillna(0.0).clip(lower=0.0)
+            total_snapshot_oi = float(oi_values.sum())
+            if "quote_is_valid" in contracts_df.columns and total_snapshot_oi > 0:
+                valid_quote_mask = contracts_df["quote_is_valid"].fillna(False).astype(bool)
+                quote_oi = float(oi_values[valid_quote_mask].sum())
+                quote_coverage_pct = 100.0 * quote_oi / total_snapshot_oi
+            else:
+                quote_coverage_pct = 0.0
+            strike_gex["quote_oi_coverage_pct"] = quote_coverage_pct
+
+            quality_warnings = [
+                "Provider does not expose dependable per-contract bid/ask quote-update timestamps; "
+                "chain_fetched_at_utc is the local download time, not a provider quote timestamp."
+            ]
+            if quote_coverage_pct < 80.0:
+                quality_warnings.append(
+                    f"Only {quote_coverage_pct:.1f}% of snapshot open interest has a valid bid-ask quote."
+                )
+
             _save_strike_gex_parquet(strike_gex, requested_date_str, target_symbol)
             results[target_symbol] = strike_gex
 
@@ -498,6 +520,7 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 requested_snapshot_date=requested_date_str,
                 effective_snapshot_date=str(eff_date),
                 strike_gex=strike_gex,
+                quality_warnings=quality_warnings,
             )
             append_run_manifest(run_record)
 
