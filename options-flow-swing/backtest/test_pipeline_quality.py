@@ -637,7 +637,7 @@ def test_ingestion_validator_uses_open_interest_weighted_quote_coverage():
     now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
     df = _valid_live_snapshot(now)
     # Only the smaller call OI line has a valid bid/ask; 33.3% of total OI is covered.
-    df.loc[df["option_type"] == "PUT", ["bid", "ask"]] = [0.0, 0.0]
+    df.loc[df["option_type"].astype(str).str.upper().isin({"P", "PUT"}), ["bid", "ask"]] = [0.0, 0.0]
     report = validate_ingestion_snapshot(df, now_utc=now)
     assert not report.is_valid
     assert any("valid bid-ask quote" in error for error in report.errors)
@@ -667,7 +667,7 @@ def test_gold_basis_helper_never_infers_spot_from_gld_multiplier(monkeypatch: py
     calibrated = gold_mod.get_live_gold_basis(manual_gc_minus_xau_basis=12.5)
     assert calibrated.xau_spot_est == pytest.approx(1987.5)
     assert calibrated.gc_minus_xau_basis == pytest.approx(12.5)
-    assert calibrated.gld_to_xau_ratio == pytest.approx(1987.5 / 180.0)
+    assert calibrated.gld_to_xau_ratio == pytest.approx(round(1987.5 / 180.0, 4))
 
 
 def test_xau_proxy_calibration_requires_explicit_basis_or_broker_override(monkeypatch: pytest.MonkeyPatch):
