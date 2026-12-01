@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import math
+import time
 import pandas as pd
 import yfinance as yf
 
@@ -14,6 +16,8 @@ from signals.swing_levels import SwingLevelSummary
 BASE_DIR = Path(__file__).resolve().parent.parent
 JOURNAL_CSV_PATH = BASE_DIR / "data" / "processed" / "paper_trade_journal.csv"
 SIGNAL_LOG_PATH = BASE_DIR / "data" / "processed" / "daily_swing_signals.jsonl"
+PROXY_PRICE_CACHE_TTL_SEC = 300
+_proxy_price_cache: dict[str, tuple[float, float]] = {}
 
 
 @dataclass
@@ -85,6 +89,26 @@ def open_paper_trade(
     if direction_norm not in {"LONG", "SHORT"}:
         raise ValueError("direction must be 'LONG' or 'SHORT'")
 
+    numeric_prices = {
+        "entry": entry_broker_price,
+        "stop": stop_broker_price,
+        "target": target_broker_price,
+    }
+    if any(not math.isfinite(float(price)) or float(price) <= 0 for price in numeric_prices.values()):
+        raise ValueError("Entry, stop, and target prices must be positive finite numbers")
+    if abs(float(entry_broker_price) - float(stop_broker_price)) <= 1e-9:
+        raise ValueError("Stop loss must differ from entry price")
+    if direction_norm == "LONG":
+        if float(stop_broker_price) >= float(entry_broker_price):
+            raise ValueError("LONG stop loss must be below entry price")
+        if float(target_broker_price) <= float(entry_broker_price):
+            raise ValueError("LONG target must be above entry price")
+    else:
+        if float(stop_broker_price) <= float(entry_broker_price):
+            raise ValueError("SHORT stop loss must be above entry price")
+        if float(target_broker_price) >= float(entry_broker_price):
+            raise ValueError("SHORT target must be below entry price")
+
     units, risk_usd = calculate_risk_position_size(
         account_balance_usd=account_balance_usd,
         risk_per_trade_pct=risk_per_trade_pct,
@@ -140,6 +164,31 @@ def evaluate_open_trades_against_proxy(csv_path: Path = JOURNAL_CSV_PATH) -> pd.
 
     mtm_r: list[float | None] = []
     current_proxy_prices: list[float | None] = []
+    unique_symbols = {str(row["target_symbol"]) for _, row in df.iterrows()}
+
+    proxy_close_by_symbol: dict[str, float | None] = {}
+    for sym in unique_symbols:
+        cfg = SWING_INSTRUMENTS.get(sym)
+        if not cfg:
+            proxy_close_by_symbol[sym] = None
+            continue
+
+        now = time.monotonic()
+        cached = _proxy_price_cache.get(cfg.primary_proxy)
+        if cached and now - cached[0] < PROXY_PRICE_CACHE_TTL_SEC:
+            proxy_close_by_symbol[sym] = cached[1]
+            continue
+
+        try:
+            hist = yf.Ticker(cfg.primary_proxy).history(period="2d", interval="1d")
+            if hist.empty or "Close" not in hist or hist["Close"].dropna().empty:
+                proxy_close_by_symbol[sym] = None
+            else:
+                proxy_close = float(hist["Close"].dropna().iloc[-1])
+                _proxy_price_cache[cfg.primary_proxy] = (now, proxy_close)
+                proxy_close_by_symbol[sym] = proxy_close
+        except Exception:
+            proxy_close_by_symbol[sym] = None
 
     for _, row in df.iterrows():
         sym = row["target_symbol"]
@@ -149,13 +198,12 @@ def evaluate_open_trades_against_proxy(csv_path: Path = JOURNAL_CSV_PATH) -> pd.
             current_proxy_prices.append(None)
             continue
 
-        hist = yf.Ticker(cfg.primary_proxy).history(period="2d", interval="1d")
-        if hist.empty or "Close" not in hist or hist["Close"].dropna().empty:
+        cur_proxy = proxy_close_by_symbol.get(sym)
+        if cur_proxy is None:
             mtm_r.append(None)
             current_proxy_prices.append(None)
             continue
 
-        cur_proxy = float(hist["Close"].dropna().iloc[-1])
         entry_proxy = float(row["entry_proxy_price"])
         stop_broker = float(row["stop_broker_price"])
         entry_broker = float(row["entry_broker_price"])
@@ -193,6 +241,11 @@ def close_paper_trade(
         return False
 
     idx = df.index[mask][0]
+    if "status" in df.columns and str(df.loc[idx, "status"]).upper() != "OPEN":
+        return False
+    exit_price = float(exit_broker_price)
+    if not math.isfinite(exit_price) or exit_price <= 0:
+        raise ValueError("Exit price must be a positive finite number")
     direction = str(df.loc[idx, "direction"]).upper()
     entry = float(df.loc[idx, "entry_broker_price"])
     stop = float(df.loc[idx, "stop_broker_price"])
@@ -201,10 +254,22 @@ def close_paper_trade(
     signed_move = (exit_broker_price - entry) if direction == "LONG" else (entry - exit_broker_price)
     realized_r = round(signed_move / risk_per_unit, 2) if risk_per_unit > 0 else 0.0
 
+    for col in ("status", "closed_at_utc"):
+        if col in df.columns:
+            df[col] = df[col].astype(object)
+        else:
+            df[col] = pd.Series([None] * len(df), dtype=object)
+
+    for col in ("exit_broker_price", "realized_r"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+        else:
+            df[col] = float("nan")
+
     df.loc[idx, "status"] = "CLOSED"
     df.loc[idx, "exit_broker_price"] = float(exit_broker_price)
     df.loc[idx, "closed_at_utc"] = datetime.now(timezone.utc).isoformat()
-    df.loc[idx, "realized_r"] = realized_r
+    df.loc[idx, "realized_r"] = float(realized_r)
 
     df.to_csv(csv_path, index=False)
     return True

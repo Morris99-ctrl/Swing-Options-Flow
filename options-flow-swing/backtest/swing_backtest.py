@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yfinance as yf
+import logging
+logger = logging.getLogger(__name__)
 
 from config.settings import SWING_INSTRUMENTS
 from enrich.greeks_and_gex import enrich_chain_df, aggregate_strike_gex
@@ -80,30 +82,73 @@ def _fetch_proxy_daily_history(proxy_symbol: str, lookback_period: str = "2y") -
     df = df.drop_duplicates(subset=["date_str"]).sort_values("date_str").reset_index(drop=True)
     return df
 
+def _is_fallback_snapshot(chain_df: pd.DataFrame, snap_date: str) -> bool:
+    """Detects whether a chain snapshot came from a fallback date rather than the requested date."""
+    if chain_df is None or chain_df.empty:
+        return False
+    if "is_fallback_snapshot" in chain_df.columns:
+        return bool(pd.Series(chain_df["is_fallback_snapshot"]).fillna(False).any())
+    if {"snapshot_date", "requested_snapshot_date"}.issubset(chain_df.columns):
+        req_vals = chain_df["requested_snapshot_date"].dropna().astype(str)
+        eff_vals = chain_df["snapshot_date"].dropna().astype(str)
+        if not req_vals.empty and not eff_vals.empty:
+            return req_vals.iloc[0].strip() != eff_vals.iloc[0].strip()
+        if not eff_vals.empty and eff_vals.iloc[0].strip() != str(snap_date).strip():
+            return True
+    return False
+
 
 def run_swing_regime_backtest(
     target_symbol: str,
     horizon_days: int = 5,
     spread_cost_pct: float = 0.08,
+    as_of_date: str | None = None,
+    include_fallback_snapshots: bool = True,
 ) -> RegimeBacktestStats | None:
     """
     Evaluates forward N-day proxy returns conditioned on saved snapshot GEX regime.
-    Enters on the next trading day after snapshot_date to avoid lookahead bias.
+    Enters on the next trading day after snapshot_date to avoid lookahead bias,
+    strictly enforces `snapshot_date <= as_of_date` and bar dates `<= as_of_date`,
+    and tracks fallback snapshots for auditability.
     """
     cfg = SWING_INSTRUMENTS[target_symbol]
+    cutoff_str = pd.to_datetime(as_of_date).strftime("%Y-%m-%d") if as_of_date else None
+
     snapshots = load_historical_chain_snapshots(target_symbol)
     if not snapshots:
         return None
+
+    if cutoff_str is not None:
+        snapshots = [
+            (snap_date, df)
+            for snap_date, df in snapshots
+            if pd.to_datetime(snap_date).strftime("%Y-%m-%d") <= cutoff_str
+        ]
+        if not snapshots:
+            return None
 
     hist_df = _fetch_proxy_daily_history(cfg.primary_proxy, lookback_period="1y")
     if hist_df.empty:
         return None
 
+    if cutoff_str is not None:
+        hist_df = hist_df[hist_df["date_str"] <= cutoff_str].reset_index(drop=True)
+        if hist_df.empty:
+            return None
+
     date_to_idx = {d: i for i, d in enumerate(hist_df["date_str"])}
     closes = hist_df["Close"].to_numpy(dtype=np.float64)
 
     records: list[dict] = []
+    fallback_count = 0
+
     for snap_date, chain_df in snapshots:
+        is_fallback = _is_fallback_snapshot(chain_df, snap_date)
+        if is_fallback:
+            fallback_count += 1
+        if is_fallback and not include_fallback_snapshots:
+            continue
+
         if snap_date not in date_to_idx:
             continue
         entry_idx = date_to_idx[snap_date] + 1
@@ -111,8 +156,11 @@ def run_swing_regime_backtest(
         if exit_idx >= len(closes):
             continue
 
-        entry_price = closes[entry_idx]
-        exit_price = closes[exit_idx]
+        entry_price = float(closes[entry_idx])
+        exit_price = float(closes[exit_idx])
+        if entry_price <= 0:
+            continue
+
         net_ret_pct = ((exit_price - entry_price) / entry_price) * 100.0 - spread_cost_pct
 
         enriched = enrich_chain_df(chain_df)
@@ -124,6 +172,8 @@ def run_swing_regime_backtest(
         records.append(
             {
                 "snapshot_date": snap_date,
+                "as_of_date": cutoff_str,
+                "is_fallback_snapshot": is_fallback,
                 "is_pos_gex": net_gex >= 0,
                 "net_ret_pct": net_ret_pct,
             }
@@ -131,6 +181,16 @@ def run_swing_regime_backtest(
 
     if not records:
         return None
+
+    if fallback_count > 0:
+        logger.info(
+            "[%s | as_of=%s] Evaluated %d snapshots (%d flagged as fallback; include_fallback=%s)",
+            target_symbol,
+            cutoff_str or "latest",
+            len(records),
+            fallback_count,
+            include_fallback_snapshots,
+        )
 
     bt_df = pd.DataFrame(records)
     pos_df = bt_df[bt_df["is_pos_gex"]]
@@ -200,11 +260,11 @@ def evaluate_historical_wall_reactions(
         if wall_type == "PUT_WALL":
             # Long bounce expectation
             gross_dir_pct = ((exit_price - entry) / entry) * 100.0
-            max_adverse_pct = ((float(win_lows.min()) - entry) / entry) * 100.0
+            max_adverse_pct = ((entry - float(win_lows.min())) / entry) * 100.0
         else:
             # Short fade expectation
             gross_dir_pct = ((entry - exit_price) / entry) * 100.0
-            max_adverse_pct = ((entry - float(win_highs.max())) / entry) * 100.0
+            max_adverse_pct = ((float(win_highs.max()) - entry) / entry) * 100.0
 
         directional_rets.append(gross_dir_pct - spread_cost_pct)
         adverse_moves.append(max_adverse_pct)
@@ -229,6 +289,35 @@ def evaluate_historical_wall_reactions(
         spread_cost_pct=spread_cost_pct,
     )
 
+
+def load_historical_chain_snapshots(
+    target_symbol: str,
+    root_dir: Path = RAW_CHAIN_DIR,
+    as_of_date: str | None = None,
+) -> list[tuple[str, pd.DataFrame]]:
+    """
+    Loads all saved raw Parquet snapshots for a target symbol sorted chronologically,
+    strictly enforcing `snapshot_date <= as_of_date` when `as_of_date` is provided.
+    """
+    snapshots: list[tuple[str, pd.DataFrame]] = []
+    if not root_dir.exists():
+        return snapshots
+
+    cutoff_str = pd.to_datetime(as_of_date).strftime("%Y-%m-%d") if as_of_date else None
+
+    for date_dir in sorted(root_dir.glob("snapshot_date=*")):
+        snap_label = date_dir.name.replace("snapshot_date=", "")
+        snap_date_str = pd.to_datetime(snap_label).strftime("%Y-%m-%d")
+        if cutoff_str is not None and snap_date_str > cutoff_str:
+            continue
+
+        chain_file = date_dir / f"symbol={target_symbol}" / "chain.parquet"
+        if chain_file.exists():
+            df = pd.read_parquet(chain_file)
+            if not df.empty:
+                snapshots.append((snap_date_str, df))
+
+    return snapshots
 
 if __name__ == "__main__":
     from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot

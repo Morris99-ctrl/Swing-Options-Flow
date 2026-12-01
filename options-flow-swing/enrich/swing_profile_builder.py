@@ -13,6 +13,7 @@ from enrich.gold_flow_enrichment import (
     attach_oi_deltas_from_duckdb,
     estimate_25d_skew_and_swing_gex,
 )
+from enrich.greeks_and_gex import enrich_chain_df
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DUCKDB_PATH = BASE_DIR / "data" / "processed" / "options_flow.duckdb"
@@ -84,8 +85,14 @@ def build_enriched_strike_profile(
                     ).fetchdf()
 
                     if not contracts.empty:
+                        contracts_enriched = enrich_chain_df(
+                            chain_df=contracts,
+                            spot_price=float(proxy_spot),
+                            snapshot_date=str(snap),
+                            proxy_symbol=proxy_symbol,
+                        )
                         contracts_with_doi = attach_oi_deltas_from_duckdb(
-                            current_contracts=contracts,
+                            current_contracts=contracts_enriched,
                             snapshot_date=str(snap),
                             symbol=proxy_symbol,
                             db_path=db_path,

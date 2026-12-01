@@ -164,16 +164,85 @@ def save_contracts_to_storage(
         )
         con.execute("ALTER TABLE raw_option_chains ADD COLUMN IF NOT EXISTS proxy_symbol VARCHAR")
         con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS option_contracts (
+                symbol VARCHAR,
+                proxy_symbol VARCHAR,
+                snapshot_date VARCHAR,
+                expiration VARCHAR,
+                dte DOUBLE,
+                option_type VARCHAR,
+                strike DOUBLE,
+                spot_price DOUBLE,
+                open_interest DOUBLE,
+                volume DOUBLE,
+                impliedVolatility DOUBLE
+            )
+            """
+        )
+        con.execute(
             "DELETE FROM raw_option_chains WHERE symbol = ? AND CAST(snapshot_date AS VARCHAR) = ?",
             [target_symbol, snap],
         )
+        proxy_symbol = str(contracts_df["proxy_symbol"].iloc[0]) if "proxy_symbol" in contracts_df.columns else target_symbol
+        con.execute(
+            "DELETE FROM option_contracts WHERE symbol = ? AND CAST(snapshot_date AS VARCHAR) = ?",
+            [proxy_symbol, snap],
+        )
         con.register("incoming_raw_chains", contracts_df)
+        raw_columns = {row[0] for row in con.execute("DESCRIBE raw_option_chains").fetchall()}
+        insert_columns = [
+            "symbol",
+            "proxy_symbol",
+            "snapshot_date",
+            "expiration",
+            "dte",
+            "option_type",
+            "strike",
+            "spot_price",
+        ]
+        select_exprs = [
+            "symbol",
+            "COALESCE(proxy_symbol, symbol) AS proxy_symbol",
+            "snapshot_date",
+            "expiration",
+            "dte",
+            "option_type",
+            "strike",
+            "spot_price",
+        ]
+        if "target_symbol" in raw_columns:
+            insert_columns.append("target_symbol")
+            select_exprs.append("symbol AS target_symbol")
+        if "openInterest" in raw_columns:
+            insert_columns.append("openInterest")
+            select_exprs.append("open_interest AS openInterest")
+        elif "open_interest" in raw_columns:
+            insert_columns.append("open_interest")
+            select_exprs.append("open_interest")
+        if "volume" in raw_columns:
+            insert_columns.append("volume")
+            select_exprs.append("volume")
+        if "impliedVolatility" in raw_columns:
+            insert_columns.append("impliedVolatility")
+            select_exprs.append("implied_volatility AS impliedVolatility")
+        elif "implied_volatility" in raw_columns:
+            insert_columns.append("implied_volatility")
+            select_exprs.append("implied_volatility")
+
+        con.execute(
+            f"""
+            INSERT INTO raw_option_chains ({", ".join(insert_columns)})
+            SELECT {", ".join(select_exprs)}
+            FROM incoming_raw_chains
+            """
+        )
         con.execute(
             """
-            INSERT INTO raw_option_chains
+            INSERT INTO option_contracts
             SELECT
-                symbol,
-                COALESCE(proxy_symbol, symbol) AS proxy_symbol,
+                proxy_symbol AS symbol,
+                proxy_symbol,
                 snapshot_date,
                 expiration,
                 dte,
@@ -182,7 +251,7 @@ def save_contracts_to_storage(
                 spot_price,
                 open_interest,
                 volume,
-                implied_volatility
+                implied_volatility AS impliedVolatility
             FROM incoming_raw_chains
             """
         )
@@ -196,7 +265,7 @@ def ingest_all_swing_chains(snapshot_date: str | None = None) -> dict[str, pd.Da
     ingested: dict[str, pd.DataFrame] = {}
 
     for target_symbol, cfg in SWING_INSTRUMENTS.items():
-        proxy_symbol = cfg.get("proxy", target_symbol) if isinstance(cfg, dict) else str(cfg)
+        proxy_symbol = cfg.get("primary_proxy", target_symbol) if isinstance(cfg, dict) else cfg.primary_proxy
         df = fetch_proxy_chain(
             proxy_symbol=proxy_symbol,
             target_symbol=target_symbol,

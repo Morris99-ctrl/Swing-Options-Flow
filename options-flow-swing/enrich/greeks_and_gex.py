@@ -1,6 +1,7 @@
 
 
 from __future__ import annotations
+from enrich.run_manifest import append_run_manifest, build_enrichment_run_record
 
 from datetime import timezone
 import math
@@ -12,6 +13,14 @@ import pandas as pd
 from scipy.stats import norm
 
 from config.settings import SWING_INSTRUMENTS
+
+import os
+import uuid
+
+import logging
+from enrich.data_quality import validate_option_chain_df, validate_strike_gex_df
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 GEX_PROFILES_DIR = BASE_DIR / "data" / "processed" / "gex_profiles"
@@ -314,15 +323,21 @@ def aggregate_strike_gex(
     grouped["snapshot_date"] = snap_str
     return grouped
 
-
 def enrich_contracts_to_strike_gex(
     contracts_df: pd.DataFrame,
     proxy_symbol: str,
     snapshot_date: str,
     risk_free_rate: float = 0.045,
+    requested_snapshot_date: str | None = None,
+    strict_quality: bool = False,
 ) -> pd.DataFrame:
-    """Enriches raw contracts and aggregates them into strike-level GEX."""
-    if contracts_df is None or contracts_df.empty:
+    """Enriches raw contracts, validates input/output quality, and aggregates into strike-level GEX."""
+    req_date = str(requested_snapshot_date or snapshot_date)
+    chain_report = validate_option_chain_df(contracts_df, strict=strict_quality)
+    for warn in chain_report.warnings:
+        logger.warning("[%s | snap=%s (req=%s)] chain quality warning: %s", proxy_symbol, snapshot_date, req_date, warn)
+
+    if contracts_df is None or contracts_df.empty or not chain_report.is_valid:
         return pd.DataFrame(
             columns=[
                 "strike",
@@ -335,8 +350,11 @@ def enrich_contracts_to_strike_gex(
                 "spot_price",
                 "proxy_spot",
                 "snapshot_date",
+                "requested_snapshot_date",
+                "is_fallback_snapshot",
             ]
         )
+
     enriched = enrich_chain_df(
         chain_df=contracts_df,
         spot_price=None,
@@ -344,26 +362,42 @@ def enrich_contracts_to_strike_gex(
         proxy_symbol=proxy_symbol,
         risk_free_rate=risk_free_rate,
     )
-    return aggregate_strike_gex(
+    strike_gex = aggregate_strike_gex(
         enriched_df=enriched,
         proxy_symbol=proxy_symbol,
         snapshot_date=snapshot_date,
     )
+    strike_gex["requested_snapshot_date"] = req_date
+    strike_gex["is_fallback_snapshot"] = str(snapshot_date) != req_date
 
+    gex_report = validate_strike_gex_df(strike_gex, strict=strict_quality)
+    for warn in gex_report.warnings:
+        logger.warning("[%s | snap=%s] strike_gex warning: %s", proxy_symbol, snapshot_date, warn)
+
+    return strike_gex
 
 def _save_strike_gex_parquet(strike_gex: pd.DataFrame, snapshot_date: str, target_symbol: str) -> None:
-    """Writes partitioned strike_gex.parquet under data/processed/gex_profiles/."""
+    """Atomically writes strike_gex.parquet under data/processed/gex_profiles/."""
     if strike_gex.empty:
         return
     out_dir = GEX_PROFILES_DIR / f"snapshot_date={snapshot_date}" / f"symbol={target_symbol}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    strike_gex.to_parquet(out_dir / "strike_gex.parquet", index=False)
+    final_path = out_dir / "strike_gex.parquet"
+    tmp_path = out_dir / f".strike_gex.{uuid.uuid4().hex}.tmp.parquet"
+    try:
+        strike_gex.to_parquet(tmp_path, index=False)
+        os.replace(tmp_path, final_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str, pd.DataFrame]:
     """
     Reads `raw_option_chains` from DuckDB (falling back to the most recent snapshot
-    with positive OI if the latest snapshot has 0 OI) and returns `{target_symbol: strike_gex_df}`.
+    with positive OI if the latest snapshot has 0 OI), persists strike GEX Parquet
+    files atomically, appends a manifest audit record per symbol, and returns
+    `{target_symbol: strike_gex_df}`.
     """
     if not db_path.exists():
         raise FileNotFoundError(f"DuckDB database not found at {db_path}")
@@ -392,21 +426,30 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
             if not latest_date:
                 continue
 
+            requested_date_str = str(latest_date)
             eff_date, contracts_df = resolve_non_zero_oi_snapshot(
                 con=con,
                 symbols=candidates,
-                latest_snapshot_date=str(latest_date),
+                latest_snapshot_date=requested_date_str,
             )
             strike_gex = enrich_contracts_to_strike_gex(
                 contracts_df=contracts_df,
                 proxy_symbol=proxy_symbol,
                 snapshot_date=eff_date,
+                requested_snapshot_date=requested_date_str,
             )
-            _save_strike_gex_parquet(strike_gex, str(latest_date), target_symbol)
+            _save_strike_gex_parquet(strike_gex, requested_date_str, target_symbol)
             results[target_symbol] = strike_gex
+
+            run_record = build_enrichment_run_record(
+                target_symbol=target_symbol,
+                proxy_symbol=proxy_symbol,
+                requested_snapshot_date=requested_date_str,
+                effective_snapshot_date=str(eff_date),
+                strike_gex=strike_gex,
+            )
+            append_run_manifest(run_record)
 
         return results
     finally:
         con.close()
-
-        

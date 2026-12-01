@@ -39,7 +39,7 @@ from signals.alerts import (
 from signals.swing_levels import SwingLevelSummary, classify_call_wall_action, compute_swing_levels
 
 st.set_page_config(
-    page_title="Swing Options Flow | XAUUSD & NAS100",
+    page_title="PulseFlow | Swing Options Terminal",
     page_icon="⚡",
     layout="wide",
 )
@@ -58,34 +58,89 @@ for key, default in [
 SLEEK_3D_STYLES = textwrap.dedent(
     """
     <style>
+    :root {
+        color-scheme: dark;
+        --cyan: #22d3ee;
+        --violet: #8b5cf6;
+        --emerald: #34d399;
+        --pink: #fb7185;
+    }
+    html {
+        scroll-behavior: smooth;
+        scrollbar-gutter: stable;
+    }
+    body {
+        overflow-y: scroll;
+    }
+    * {
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+    }
+    ::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+    }
+    ::-webkit-scrollbar-track {
+        background: rgba(6, 9, 17, 0.8);
+    }
+    ::-webkit-scrollbar-thumb {
+        background: linear-gradient(180deg, #22d3ee, #6366f1);
+        border-radius: 999px;
+        border: 2px solid rgba(6, 9, 17, 0.8);
+    }
     .stApp {
         background:
-            radial-gradient(circle at 10% 0%, rgba(6, 182, 212, 0.12), transparent 38%),
-            radial-gradient(circle at 90% 8%, rgba(59, 130, 246, 0.11), transparent 40%),
-            linear-gradient(180deg, #060911 0%, #090e1a 100%);
+            radial-gradient(circle at 12% -10%, rgba(34, 211, 238, 0.20), transparent 34%),
+            radial-gradient(circle at 92% 4%, rgba(139, 92, 246, 0.18), transparent 38%),
+            radial-gradient(circle at 52% 100%, rgba(16, 185, 129, 0.07), transparent 42%),
+            linear-gradient(145deg, #050713 0%, #080d1a 48%, #0a0920 100%);
         color: #f1f5f9;
+        background-attachment: fixed;
     }
+    .block-container {
+        max-width: 1800px;
+        padding-top: 1.35rem;
+        padding-bottom: 4rem;
+    }
+    #MainMenu, footer { visibility: hidden; }
     [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #0a101d 0%, #070b14 100%);
-        border-right: 1px solid rgba(148, 163, 184, 0.14);
+        background:
+            linear-gradient(180deg, rgba(10, 16, 31, 0.98), rgba(7, 9, 20, 0.98));
+        border-right: 1px solid rgba(34, 211, 238, 0.12);
+        box-shadow: 20px 0 50px rgba(0, 0, 0, 0.22);
     }
+    [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.55rem; }
+    [data-testid="stSidebar"] hr { border-color: rgba(148, 163, 184, 0.12); }
+    [data-testid="stSidebar"] h2 { letter-spacing: -0.02em; }
     .stTabs [data-baseweb="tab-list"] {
-        gap: 8px;
-        background: rgba(13, 19, 34, 0.85);
-        padding: 6px;
-        border-radius: 14px;
-        border: 1px solid rgba(148, 163, 184, 0.14);
+        position: sticky;
+        top: 8px;
+        z-index: 30;
+        gap: 6px;
+        background: rgba(12, 18, 35, 0.94);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        padding: 7px;
+        border-radius: 16px;
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        box-shadow: 0 16px 36px rgba(0, 0, 0, 0.34);
     }
     .stTabs [data-baseweb="tab"] {
-        border-radius: 10px;
-        padding: 8px 14px;
+        border-radius: 11px;
+        padding: 9px 14px;
         color: #94a3b8;
         font-weight: 600;
+        transition: color 160ms ease, background 160ms ease, transform 160ms ease;
     }
     .stTabs [aria-selected="true"] {
-        background: linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(37, 99, 235, 0.22)) !important;
+        background: linear-gradient(135deg, rgba(34, 211, 238, 0.28), rgba(139, 92, 246, 0.26)) !important;
         color: #f8fafc !important;
-        border: 1px solid rgba(34, 211, 238, 0.35) !important;
+        border: 1px solid rgba(34, 211, 238, 0.42) !important;
+        box-shadow: 0 8px 22px rgba(34, 211, 238, 0.10);
+    }
+    .stTabs [data-baseweb="tab"]:hover {
+        color: #e2e8f0;
+        transform: translateY(-1px);
     }
     .hero-shell {
         position: relative;
@@ -94,13 +149,31 @@ SLEEK_3D_STYLES = textwrap.dedent(
         margin-bottom: 16px;
         background:
             radial-gradient(circle at 8% 15%, rgba(34, 211, 238, 0.18), transparent 45%),
-            radial-gradient(circle at 92% 20%, rgba(99, 102, 241, 0.16), transparent 45%),
-            linear-gradient(145deg, rgba(15, 23, 42, 0.94), rgba(7, 11, 20, 0.98));
-        border: 1px solid rgba(148, 163, 184, 0.20);
+            radial-gradient(circle at 92% 20%, rgba(139, 92, 246, 0.22), transparent 45%),
+            linear-gradient(145deg, rgba(15, 23, 42, 0.96), rgba(7, 11, 20, 0.98));
+        border: 1px solid rgba(34, 211, 238, 0.16);
         box-shadow:
             0 24px 48px -18px rgba(0, 0, 0, 0.92),
+            0 0 40px rgba(34, 211, 238, 0.05),
             inset 0 1px 0 rgba(255, 255, 255, 0.18);
         overflow: hidden;
+        isolation: isolate;
+    }
+    .hero-shell::after {
+        content: "";
+        position: absolute;
+        right: -80px;
+        top: -130px;
+        width: 240px;
+        height: 240px;
+        border-radius: 999px;
+        background: conic-gradient(from 20deg, rgba(34,211,238,.34), rgba(139,92,246,.20), transparent 58%);
+        filter: blur(18px);
+        z-index: -1;
+        animation: pulseGlow 7s ease-in-out infinite;
+    }
+    @keyframes pulseGlow {
+        50% { transform: scale(1.12) rotate(18deg); opacity: .72; }
     }
     .hero-title {
         font-size: 27px;
@@ -124,14 +197,15 @@ SLEEK_3D_STYLES = textwrap.dedent(
         position: relative;
         border-radius: 16px;
         padding: 16px 18px;
-        background: linear-gradient(150deg, rgba(17, 26, 46, 0.92), rgba(8, 13, 24, 0.98));
-        border: 1px solid rgba(148, 163, 184, 0.18);
+        background:
+            linear-gradient(150deg, rgba(17, 26, 46, 0.94), rgba(8, 13, 24, 0.98));
+        border: 1px solid rgba(148, 163, 184, 0.16);
         box-shadow:
             0 16px 32px -12px rgba(0, 0, 0, 0.88),
             inset 0 1px 0 rgba(255, 255, 255, 0.20);
-        transform: perspective(950px) rotateX(2deg);
-        transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+        transition: transform 180ms cubic-bezier(.2,.8,.2,1), box-shadow 180ms ease, border-color 180ms ease;
         overflow: hidden;
+        will-change: transform;
     }
     .glossy-card::before {
         content: "";
@@ -145,11 +219,11 @@ SLEEK_3D_STYLES = textwrap.dedent(
         pointer-events: none;
     }
     .glossy-card:hover {
-        transform: perspective(950px) rotateX(0deg) translateY(-4px);
-        border-color: rgba(34, 211, 238, 0.55);
+        transform: translateY(-5px) scale(1.008);
+        border-color: rgba(34, 211, 238, 0.50);
         box-shadow:
             0 24px 40px -14px rgba(0, 0, 0, 0.95),
-            0 0 24px rgba(34, 211, 238, 0.16),
+            0 0 28px rgba(34, 211, 238, 0.13),
             inset 0 1px 0 rgba(255, 255, 255, 0.30);
     }
     .card-label {
@@ -186,6 +260,54 @@ SLEEK_3D_STYLES = textwrap.dedent(
     .accent-pos { color: #34d399; }
     .accent-neg { color: #fb7185; }
     .accent-warn { color: #38bdf8; }
+    .stButton > button,
+    .stFormSubmitButton > button {
+        border-radius: 11px;
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        background: linear-gradient(135deg, rgba(15, 23, 42, 0.96), rgba(30, 41, 59, 0.92));
+        color: #f8fafc;
+        font-weight: 700;
+        box-shadow: 0 8px 18px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255,255,255,.10);
+        transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .stButton > button:hover,
+    .stFormSubmitButton > button:hover {
+        transform: translateY(-2px);
+        border-color: rgba(34, 211, 238, 0.55);
+        box-shadow: 0 12px 24px rgba(0, 0, 0, 0.34), 0 0 18px rgba(34, 211, 238, 0.10);
+    }
+    [data-baseweb="select"] > div,
+    [data-baseweb="input"] > div,
+    [data-baseweb="textarea"] > div {
+        border-radius: 10px !important;
+        border-color: rgba(148, 163, 184, 0.20) !important;
+        background: rgba(10, 16, 30, 0.88) !important;
+        transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    [data-baseweb="select"] > div:focus-within,
+    [data-baseweb="input"] > div:focus-within,
+    [data-baseweb="textarea"] > div:focus-within {
+        border-color: rgba(34, 211, 238, 0.72) !important;
+        box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.08) !important;
+    }
+    [data-testid="stDataFrame"] {
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 14px;
+        overflow: hidden;
+        box-shadow: 0 16px 32px rgba(0, 0, 0, 0.20);
+    }
+    [data-testid="stAlert"] {
+        border-radius: 13px;
+        border-width: 1px;
+        backdrop-filter: blur(10px);
+    }
+    [data-testid="stForm"] {
+        border: 1px solid rgba(148, 163, 184, 0.15);
+        border-radius: 16px;
+        padding: 18px;
+        background: linear-gradient(145deg, rgba(13, 20, 36, 0.92), rgba(8, 13, 24, 0.94));
+        box-shadow: 0 18px 38px rgba(0, 0, 0, 0.25);
+    }
     @media (max-width: 1100px) {
         .swing-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
@@ -626,9 +748,17 @@ with st.sidebar:
 
     if st.button("🔄 Refresh Option Chains (EOD/Delayed)", use_container_width=True):
         with st.spinner("Fetching option chains from proxy..."):
-            ingest_all_swing_chains()
-            st.cache_data.clear()
-        st.success("Snapshots updated!")
+            try:
+                ingested = ingest_all_swing_chains()
+                st.cache_data.clear()
+            except Exception as exc:
+                st.error(f"Option-chain refresh failed: {exc}")
+            else:
+                st.success(
+                    f"Snapshots updated for {len(ingested)} instrument(s)!"
+                    if ingested
+                    else "No new option-chain snapshots were returned."
+                )
 
     st.divider()
     st.subheader("Broker Spot Override (Optional)")
@@ -646,10 +776,7 @@ with st.sidebar:
 
     fallback_basis = 0.0
     if selected_symbol == "XAUUSD" and not use_override:
-        basis_snap = get_live_gold_basis(
-            broker_xau_spot=None,
-            manual_gc_minus_xau_basis=st.session_state["xau_gc_basis_val"] or None,
-        )
+        basis_snap = load_gold_basis(float(st.session_state["xau_gc_basis_val"]))
         gc_str = f"{basis_snap.gc_front_price:,.2f}" if basis_snap.gc_front_price is not None else "N/A"
         gld_str = f"{basis_snap.gld_price:,.2f}" if basis_snap.gld_price is not None else "N/A"
         st.caption(f"Live Ref — `GC=F`: **{gc_str}** | `GLD`: **{gld_str}**")
@@ -694,6 +821,71 @@ def load_enriched_profiles() -> dict[str, pd.DataFrame]:
     return run_enrichment_for_latest_snapshot()
 
 
+@st.cache_data(ttl=300)
+def load_gold_basis(manual_basis: float) -> object:
+    return get_live_gold_basis(
+        broker_xau_spot=None,
+        manual_gc_minus_xau_basis=manual_basis or None,
+    )
+
+
+@st.cache_data(ttl=60)
+def load_swing_summary(
+    strike_gex: pd.DataFrame,
+    target_symbol: str,
+    broker_override_val: float | None,
+    fallback_basis: float,
+) -> SwingLevelSummary:
+    return compute_swing_levels(
+        strike_gex=strike_gex,
+        target_symbol=target_symbol,
+        broker_spot_override=broker_override_val,
+        fallback_gold_basis=fallback_basis,
+    )
+
+
+@st.cache_data(ttl=300)
+def load_enriched_bundle(
+    strike_gex: pd.DataFrame,
+    target_symbol: str,
+    proxy_symbol: str,
+    proxy_spot: float,
+    snapshot_date: str,
+) -> tuple[pd.DataFrame, SkewRegime, float]:
+    bundle = build_enriched_strike_profile(
+        strike_gex=strike_gex,
+        target_symbol=target_symbol,
+        proxy_symbol=proxy_symbol,
+        proxy_spot=proxy_spot,
+        snapshot_date=snapshot_date,
+    )
+    return bundle.strike_df, bundle.skew, bundle.total_swing_gex_m
+
+
+@st.cache_data(ttl=900)
+def load_wall_reaction(
+    target_symbol: str,
+    wall_strike_proxy: float,
+    wall_type: str,
+    band: float,
+    horizon: int,
+) -> dict | None:
+    result = evaluate_historical_wall_reactions(
+        target_symbol=target_symbol,
+        wall_strike_proxy=wall_strike_proxy,
+        wall_type=wall_type,
+        zone_band_pct=band,
+        horizon_days=horizon,
+    )
+    return asdict(result) if result else None
+
+
+@st.cache_data(ttl=900)
+def load_regime_backtest(target_symbol: str, horizon: int) -> dict | None:
+    result = run_swing_regime_backtest(target_symbol, horizon_days=horizon)
+    return asdict(result) if result else None
+
+
 try:
     profiles = load_enriched_profiles()
 except FileNotFoundError:
@@ -705,26 +897,24 @@ if selected_symbol not in profiles or profiles[selected_symbol].empty:
     st.stop()
 
 strike_gex = profiles[selected_symbol].copy()
-summary = compute_swing_levels(
-    strike_gex=strike_gex,
-    target_symbol=selected_symbol,
-    broker_spot_override=broker_override_val,
-    fallback_gold_basis=fallback_basis,
+summary = load_swing_summary(
+    strike_gex,
+    selected_symbol,
+    broker_override_val,
+    fallback_basis,
 )
 
 strike_gex["broker_level"] = (strike_gex["strike"] * summary.conversion_ratio).round(2)
 
-bundle = build_enriched_strike_profile(
-    strike_gex=strike_gex,
-    target_symbol=selected_symbol,
-    proxy_symbol=summary.proxy_symbol,
-    proxy_spot=summary.proxy_spot,
-    snapshot_date=summary.snapshot_date,
+strike_gex, skew, total_swing_gex_m = load_enriched_bundle(
+    strike_gex,
+    selected_symbol,
+    summary.proxy_symbol,
+    summary.proxy_spot,
+    summary.snapshot_date,
 )
-strike_gex = bundle.strike_df
-skew = bundle.skew
 
-active_gex_m = bundle.total_swing_gex_m if use_swing_gex else summary.total_net_gex_m
+active_gex_m = total_swing_gex_m if use_swing_gex else summary.total_net_gex_m
 call_wall_tag, call_wall_note = classify_call_wall_action(
     total_net_gex_m=active_gex_m,
     skew_label=skew.label,
@@ -733,7 +923,7 @@ call_wall_tag, call_wall_note = classify_call_wall_action(
 
 render_sleek_header_and_kpis(
     summary=summary,
-    swing_gex_m=bundle.total_swing_gex_m,
+    swing_gex_m=total_swing_gex_m,
     skew=skew,
     call_wall_tag=call_wall_tag,
     call_wall_note=call_wall_note,
@@ -770,7 +960,6 @@ with tab_gex:
         )
     )
 
-    fig_gex.add_vline(x=summary.broker_spot_est, line_dash="solid", line_color="#22d3ee", annotation_text="Spot")
     vline_specs = [
         (summary.broker_spot_est, "Spot", "solid", "#22d3ee"),
     ]
@@ -815,7 +1004,7 @@ with tab_gex:
             borderpad=2,
         )
         prev_x = x_num
-        
+
     apply_sleek_plotly_layout(
         fig_gex,
         title=f"{selected_symbol} · {plot_gex_label} by Mapped Strike",
@@ -885,7 +1074,7 @@ with tab_3d:
         st.rerun()
 
     if auto_btn_col.button("⚡ Auto Stop & Target", use_container_width=True):
-        inferred_dir = st.session_state.get("form_direction") or (
+        inferred_dir = st.session_state.get(f"form_direction_{selected_symbol}") or (
             "LONG" if chosen_price <= summary.broker_spot_est else "SHORT"
         )
         auto_stop, auto_target, rationale = compute_auto_stop_and_target(
@@ -954,40 +1143,40 @@ with tab_bt:
     horizon = c1.selectbox("Forward Swing Horizon (Trading Days)", [3, 5, 10], index=1)
     band = c2.slider("Wall Touch Zone Band (%)", 0.5, 3.0, 1.5, 0.25)
 
-    put_bt = evaluate_historical_wall_reactions(
-        target_symbol=selected_symbol,
-        wall_strike_proxy=summary.put_wall_proxy,
-        wall_type="PUT_WALL",
-        zone_band_pct=band,
-        horizon_days=horizon,
+    put_bt = load_wall_reaction(
+        selected_symbol,
+        summary.put_wall_proxy,
+        "PUT_WALL",
+        band,
+        horizon,
     )
-    call_bt = evaluate_historical_wall_reactions(
-        target_symbol=selected_symbol,
-        wall_strike_proxy=summary.call_wall_proxy,
-        wall_type="CALL_WALL",
-        zone_band_pct=band,
-        horizon_days=horizon,
+    call_bt = load_wall_reaction(
+        selected_symbol,
+        summary.call_wall_proxy,
+        "CALL_WALL",
+        band,
+        horizon,
     )
 
     bcol1, bcol2 = st.columns(2)
     with bcol1:
         st.markdown(f"**Put Wall Bounce (`{summary.put_wall_broker:,.2f}`)**")
         if put_bt:
-            st.json(asdict(put_bt))
+            st.json(put_bt)
         else:
             st.info("No historical touches in lookback window.")
 
     with bcol2:
         st.markdown(f"**Call Wall Fade (`{summary.call_wall_broker:,.2f}`)**")
         if call_bt:
-            st.json(asdict(call_bt))
+            st.json(call_bt)
         else:
             st.info("No historical touches in lookback window.")
 
-    reg_bt = run_swing_regime_backtest(selected_symbol, horizon_days=horizon)
+    reg_bt = load_regime_backtest(selected_symbol, horizon)
     if reg_bt:
         st.markdown("**Saved Snapshot Regime Performance**")
-        st.json(asdict(reg_bt))
+        st.json(reg_bt)
     else:
         st.caption("Keep running daily EOD snapshots to unlock multi-day saved GEX regime backtest stats.")
 
@@ -1003,7 +1192,18 @@ with tab_alerts:
     st.markdown(brief_text)
 
     if alerts:
-        log_alerts(alerts)
+        alert_signature_key = f"logged_alert_signatures_{selected_symbol}"
+        previously_logged = set(st.session_state.get(alert_signature_key, []))
+        new_alerts = [
+            alert
+            for alert in alerts
+            if (alert.timestamp_utc[:10], alert.trigger_type, alert.message) not in previously_logged
+        ]
+        if new_alerts:
+            log_alerts(new_alerts)
+            for alert in new_alerts:
+                previously_logged.add((alert.timestamp_utc[:10], alert.trigger_type, alert.message))
+            st.session_state[alert_signature_key] = list(previously_logged)
 
     col_tg, col_dc = st.columns(2)
     with col_tg:
@@ -1047,13 +1247,13 @@ with tab_journal:
 
     with st.form("paper_trade_form", clear_on_submit=True):
         f1, f2, f3 = st.columns(3)
-        direction = f1.selectbox("Direction", ["LONG", "SHORT"], key="form_direction")
+        direction = f1.selectbox("Direction", ["LONG", "SHORT"], key=f"form_direction_{selected_symbol}")
         entry_px = f2.number_input(
             "Entry Broker Price",
             min_value=0.01,
             value=default_entry,
             step=0.5,
-            key="form_entry_px",
+            key=f"form_entry_px_{selected_symbol}",
         )
         stop_px = f3.number_input(
             "Stop Loss Broker Price",
@@ -1062,7 +1262,7 @@ with tab_journal:
             if st.session_state["journal_stop_px"] is not None
             else float(summary.put_wall_broker if direction == "LONG" else summary.call_wall_broker),
             step=0.5,
-            key="form_stop_px",
+            key=f"form_stop_px_{selected_symbol}",
         )
 
         f4, f5, f6 = st.columns(3)
@@ -1073,7 +1273,7 @@ with tab_journal:
             if st.session_state["journal_target_px"] is not None
             else float(summary.call_wall_broker if direction == "LONG" else summary.put_wall_broker),
             step=0.5,
-            key="form_target_px",
+            key=f"form_target_px_{selected_symbol}",
         )
         acct_bal = f5.number_input("Paper Account Balance ($)", min_value=100.0, value=10000.0, step=500.0)
         risk_pct = f6.slider("Risk per Trade (%)", min_value=0.25, max_value=3.00, value=1.00, step=0.25)
@@ -1085,6 +1285,10 @@ with tab_journal:
             units_preview, risk_preview = calculate_risk_position_size(acct_bal, risk_pct, entry_px, stop_px)
             if units_preview <= 0:
                 st.error("Stop loss must differ from entry price so risk per unit is greater than zero.")
+            elif direction == "LONG" and (stop_px >= entry_px or target_px <= entry_px):
+                st.error("For a LONG trade, stop must be below entry and target must be above entry.")
+            elif direction == "SHORT" and (stop_px <= entry_px or target_px >= entry_px):
+                st.error("For a SHORT trade, stop must be above entry and target must be below entry.")
             else:
                 created = open_paper_trade(
                     summary=summary,

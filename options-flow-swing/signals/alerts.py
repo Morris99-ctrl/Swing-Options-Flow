@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import urllib.request
+import math
+
 
 from signals.swing_levels import SwingLevelSummary
 
@@ -21,6 +23,18 @@ class SwingAlert:
     trigger_type: str      # "GAMMA_FLIP_PROXIMITY", "PUT_WALL_ZONE", "CALL_WALL_ZONE", "EXTREME_PCR"
     message: str
 
+def _safe_float(val: object, default: float | None = None) -> float | None:
+    """Safely coerces scalar values to finite floats, rejecting containers or NaNs."""
+    if val is None or isinstance(val, (dict, list, tuple, set)):
+        return default
+    if hasattr(val, "__dataframe__") or hasattr(val, "to_frame"):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
 
 def evaluate_swing_alerts(
     summary: SwingLevelSummary,
@@ -30,18 +44,24 @@ def evaluate_swing_alerts(
 ) -> list[SwingAlert]:
     """
     Evaluates multi-day swing conditions for XAUUSD or NAS100 without triggering on noisy intraday ticks.
+    Coerces numeric fields defensively so malformed summary attributes or thresholds never raise TypeError.
     """
     now_utc = datetime.now(timezone.utc).isoformat()
     alerts: list[SwingAlert] = []
-    spot = summary.broker_spot_est
 
-    if spot <= 0:
+    spot = _safe_float(getattr(summary, "broker_spot_est", None), 0.0) or 0.0
+    if spot <= 0.0:
         return alerts
 
+    wall_prox = _safe_float(wall_proximity_pct, 0.75) or 0.75
+    flip_prox = _safe_float(flip_proximity_pct, 0.35) or 0.35
+    pcr_thresh = _safe_float(high_pcr_threshold, 1.80) or 1.80
+
     # 1. Gamma Flip Proximity / Regime Inflection
-    if summary.gamma_flip_broker is not None:
-        flip_dist_pct = abs(spot - summary.gamma_flip_broker) / spot * 100.0
-        if flip_dist_pct <= flip_proximity_pct:
+    gamma_flip = _safe_float(getattr(summary, "gamma_flip_broker", None))
+    if gamma_flip is not None and gamma_flip > 0.0:
+        flip_dist_pct = abs(spot - gamma_flip) / spot * 100.0
+        if flip_dist_pct <= flip_prox:
             alerts.append(
                 SwingAlert(
                     timestamp_utc=now_utc,
@@ -50,56 +70,61 @@ def evaluate_swing_alerts(
                     trigger_type="GAMMA_FLIP_PROXIMITY",
                     message=(
                         f"{summary.target_symbol} spot ({spot:,.2f}) is within {flip_dist_pct:.2f}% of "
-                        f"Gamma Flip ({summary.gamma_flip_broker:,.2f}). Current regime: {summary.regime}."
+                        f"Gamma Flip ({gamma_flip:,.2f}). Current regime: {summary.regime}."
                     ),
                 )
             )
 
     # 2. Put Wall Support Zone (Long bounce watch — backed by backtest asymmetry)
-    put_dist_pct = abs(spot - summary.put_wall_broker) / spot * 100.0
-    if put_dist_pct <= wall_proximity_pct:
-        alerts.append(
-            SwingAlert(
-                timestamp_utc=now_utc,
-                target_symbol=summary.target_symbol,
-                severity="ACTIONABLE",
-                trigger_type="PUT_WALL_ZONE",
-                message=(
-                    f"{summary.target_symbol} spot ({spot:,.2f}) is inside the Put Wall support zone "
-                    f"({summary.put_wall_broker:,.2f} / {summary.proxy_symbol} {summary.put_wall_proxy}). "
-                    f"Watch for multi-day bullish reversal confirmation."
-                ),
+    put_wall = _safe_float(getattr(summary, "put_wall_broker", None))
+    if put_wall is not None and put_wall > 0.0:
+        put_dist_pct = abs(spot - put_wall) / spot * 100.0
+        if put_dist_pct <= wall_prox:
+            alerts.append(
+                SwingAlert(
+                    timestamp_utc=now_utc,
+                    target_symbol=summary.target_symbol,
+                    severity="ACTIONABLE",
+                    trigger_type="PUT_WALL_ZONE",
+                    message=(
+                        f"{summary.target_symbol} spot ({spot:,.2f}) is inside the Put Wall support zone "
+                        f"({put_wall:,.2f} / {summary.proxy_symbol} {summary.put_wall_proxy}). "
+                        f"Watch for multi-day bullish reversal confirmation."
+                    ),
+                )
             )
-        )
 
     # 3. Call Wall Resistance Zone (Caution on chasing longs; do NOT fade blindly in negative GEX)
-    call_dist_pct = abs(spot - summary.call_wall_broker) / spot * 100.0
-    if call_dist_pct <= wall_proximity_pct:
-        alerts.append(
-            SwingAlert(
-                timestamp_utc=now_utc,
-                target_symbol=summary.target_symbol,
-                severity="WATCH",
-                trigger_type="CALL_WALL_ZONE",
-                message=(
-                    f"{summary.target_symbol} spot ({spot:,.2f}) is testing the Call Wall "
-                    f"({summary.call_wall_broker:,.2f} / {summary.proxy_symbol} {summary.call_wall_proxy}). "
-                    f"In {summary.regime}, monitor for breakout vs. profit-taking."
-                ),
+    call_wall = _safe_float(getattr(summary, "call_wall_broker", None))
+    if call_wall is not None and call_wall > 0.0:
+        call_dist_pct = abs(spot - call_wall) / spot * 100.0
+        if call_dist_pct <= wall_prox:
+            alerts.append(
+                SwingAlert(
+                    timestamp_utc=now_utc,
+                    target_symbol=summary.target_symbol,
+                    severity="WATCH",
+                    trigger_type="CALL_WALL_ZONE",
+                    message=(
+                        f"{summary.target_symbol} spot ({spot:,.2f}) is testing the Call Wall "
+                        f"({call_wall:,.2f} / {summary.proxy_symbol} {summary.call_wall_proxy}). "
+                        f"In {summary.regime}, monitor for breakout vs. profit-taking."
+                    ),
+                )
             )
-        )
 
-    # 4. Extreme Put/Call OI Positioning
-    if summary.put_call_oi_ratio >= high_pcr_threshold:
+    # 4. Extreme Put/Call Open Interest Skew (Hedging climax / contrarian bottom watch)
+    pcr = _safe_float(getattr(summary, "put_call_oi_ratio", None))
+    if pcr is not None and pcr >= pcr_thresh:
         alerts.append(
             SwingAlert(
                 timestamp_utc=now_utc,
                 target_symbol=summary.target_symbol,
                 severity="INFO",
-                trigger_type="EXTREME_PCR",
+                trigger_type="EXTREME_PUT_CALL_RATIO",
                 message=(
-                    f"{summary.target_symbol} ({summary.proxy_symbol}) Put/Call OI ratio is elevated at "
-                    f"{summary.put_call_oi_ratio:.2f} (heavy downside hedging / potential fuel for short squeeze)."
+                    f"{summary.target_symbol} Put/Call OI ratio is elevated at {pcr:.2f}x "
+                    f"(threshold {pcr_thresh:.2f}x). Heavy downside hedging detected."
                 ),
             )
         )
@@ -137,8 +162,11 @@ def send_telegram_alert(text: str, bot_token: str | None = None, chat_id: str | 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = json.dumps({"chat_id": cid, "text": text, "parse_mode": "Markdown"}).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return resp.status == 200
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def send_discord_alert(text: str, webhook_url: str | None = None) -> bool:
@@ -148,8 +176,11 @@ def send_discord_alert(text: str, webhook_url: str | None = None) -> bool:
 
     payload = json.dumps({"content": text.replace("*", "**")}).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return resp.status in (200, 204)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status in (200, 204)
+    except Exception:
+        return False
 
 
 def log_alerts(alerts: list[SwingAlert], log_path: Path = ALERT_LOG_PATH) -> None:
