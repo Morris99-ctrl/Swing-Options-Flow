@@ -38,3 +38,9 @@ DIVIDEND_YIELDS: dict[str, float] = {
     "QQQ": 0.0055,
     "NDX": 0.0065,
 }
+
+# Fail-closed market-data freshness policy. Weekend/holiday closures are allowed,
+# but data older than four calendar days must not drive current levels or alerts.
+MAX_UNDERLYING_AGE_HOURS: float = 96.0
+MAX_CHAIN_AGE_HOURS: float = 96.0
+MAX_FUTURE_TIMESTAMP_SKEW_MINUTES: float = 5.0
