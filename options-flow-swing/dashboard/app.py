@@ -753,18 +753,25 @@ with st.sidebar:
     selected_symbol = st.selectbox("Instrument", options=list(SWING_INSTRUMENTS.keys()), index=0)
 
     if st.button("🔄 Refresh Option Chains (EOD/Delayed)", use_container_width=True):
-        with st.spinner("Fetching option chains from proxy..."):
+        with st.spinner("Fetching and validating option chains from proxy..."):
             try:
                 ingested = ingest_all_swing_chains()
-                st.cache_data.clear()
+                missing = sorted(set(SWING_INSTRUMENTS) - set(ingested))
+                if missing:
+                    raise DataQualityError(
+                        f"Incomplete refresh. No validated snapshots were produced for: {missing}."
+                    )
             except Exception as exc:
-                st.error(f"Option-chain refresh failed: {exc}")
+                # Do not leave an older cached profile visible after a failed refresh.
+                st.cache_data.clear()
+                st.error(f"Option-chain refresh failed. Existing data will not be displayed as a substitute: {exc}")
+                st.stop()
             else:
+                st.cache_data.clear()
                 st.success(
-                    f"Snapshots updated for {len(ingested)} instrument(s)!"
-                    if ingested
-                    else "No new option-chain snapshots were returned."
+                    "Validated snapshots refreshed for: " + ", ".join(sorted(ingested))
                 )
+                st.rerun()
 
     st.divider()
     st.subheader("Broker Spot Override (Optional)")
