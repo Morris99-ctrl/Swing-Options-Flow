@@ -79,7 +79,15 @@ Runtime data under `data/raw/` and `data/processed/` is local-only and excluded 
 
 Legacy snapshots without `underlying_asof_utc` and `chain_fetched_at_utc` are intentionally blocked from current profiles. Refresh both option chains after migration; do not restore the old DuckDB file into the active runtime path and treat it as fresh.
 
-For scheduled XAUUSD calibration, set `PULSEFLOW_GC_XAU_BASIS` to a basis measured against your broker feed. The default is unset. Without a broker spot override or explicitly verified manual basis, XAUUSD level calibration fails closed.
+For scheduled XAUUSD calibration, set both `PULSEFLOW_GC_XAU_BASIS` and `PULSEFLOW_GC_XAU_BASIS_ASOF_UTC`. The first is the measured GC-minus-broker-XAUUSD basis; the second is the timezone-aware UTC timestamp when both prices were observed.
+
+```powershell
+$env:PULSEFLOW_GC_XAU_BASIS = "YOUR_MEASURED_BASIS"
+$env:PULSEFLOW_GC_XAU_BASIS_ASOF_UTC = "YYYY-MM-DDTHH:MM:SSZ"
+python run_daily_pipeline.py
+```
+
+Replace both placeholders with a paired live observation. Do not copy example values. The basis timestamp must be no more than 30 minutes old and within 5 minutes of the selected GC bar-end time. For an M1 candle stamped 18:07 EAT, record its candle-end time as 15:08:00Z. XAUUSD calibration uses only completed 5-minute GC bars, rejects bars more than 5 minutes past completion, and does not fall back to hourly or daily futures prices. A missing, stale or misaligned basis fails closed. Without a broker spot override or a valid timestamped manual basis, XAUUSD level calibration is blocked.
 
 Yahoo Finance does not supply reliable per-contract bid/ask update timestamps in this integration. The recorded chain fetch time is the local download time; `lastTradeDate` records the last transaction, not the quote update. The ingestion gate rejects less than 50% open-interest-weighted bid/ask coverage and warns below 80%.
 
