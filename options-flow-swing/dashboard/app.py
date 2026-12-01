@@ -57,6 +57,7 @@ for key, default in [
     ("last_selected_strike_msg", ""),
     ("active_journal_symbol", None),
     ("xau_gc_basis_val", 0.0),
+    ("xau_gc_basis_asof_val", ""),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -788,6 +789,7 @@ with st.sidebar:
         )
 
     fallback_basis: float | None = None
+    fallback_basis_asof_utc: str | None = None
     if selected_symbol == "XAUUSD" and not use_override:
         basis_snap = load_gold_basis(None)
         gc_str = f"{basis_snap.gc_front_price:,.2f}" if basis_snap.gc_front_price is not None else "N/A"
@@ -811,6 +813,17 @@ with st.sidebar:
                 help="Enter the observed GC futures price minus your broker's XAUUSD spot price.",
             )
             st.session_state["xau_gc_basis_val"] = float(fallback_basis)
+            fallback_basis_asof_utc = st.text_input(
+                "Basis observation time (UTC, ISO-8601)",
+                value=st.session_state["xau_gc_basis_asof_val"],
+                placeholder="YYYY-MM-DDTHH:MM:SSZ",
+                help=(
+                    "Enter the UTC time when the paired GC and broker XAUUSD prices were observed. "
+                    "For an M1 candle stamped 18:07 EAT, use its candle-end time 15:08:00Z. "
+                    "The basis must be no more than 30 minutes old and within 5 minutes of the selected GC bar."
+                ),
+            ).strip() or None
+            st.session_state["xau_gc_basis_asof_val"] = fallback_basis_asof_utc or ""
         else:
             st.info("Supply a broker spot override above or explicitly enable a verified manual basis.")
 
@@ -847,12 +860,14 @@ def load_swing_summary(
     target_symbol: str,
     broker_override_val: float | None,
     fallback_basis: float | None,
+    fallback_basis_asof_utc: str | None,
 ) -> SwingLevelSummary:
     return compute_swing_levels(
         strike_gex=strike_gex,
         target_symbol=target_symbol,
         broker_spot_override=broker_override_val,
         fallback_gold_basis=fallback_basis,
+        fallback_gold_basis_asof_utc=fallback_basis_asof_utc,
     )
 
 
@@ -978,6 +993,7 @@ try:
         selected_symbol,
         broker_override_val,
         fallback_basis,
+        fallback_basis_asof_utc,
     )
 except (RuntimeError, ValueError) as exc:
     st.error(f"Broker-level calibration is unavailable: {exc}")
