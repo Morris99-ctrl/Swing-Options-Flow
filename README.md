@@ -23,6 +23,7 @@ The `phase-1/data-integrity` branch introduces fail-closed checks:
 - Underlying price references must have a valid source-bar timestamp and be within the configured freshness window.
 - Option-chain downloads retain local fetch time, contract last-trade time, bid/ask, IV, OI and quote-shape metadata.
 - Configured DTE and strike ranges are applied during ingestion.
+- At least 50% of open interest must have structurally valid bid/ask quotes; coverage below 80% is flagged for review.
 - Missing spot, IV or tenor inputs are not silently replaced during GEX enrichment.
 - Legacy snapshots without source-time metadata are rejected for current profiles.
 - Incomplete ingestion or enrichment blocks the daily pipeline from producing alerts.
