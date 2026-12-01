@@ -261,6 +261,9 @@ def test_enrichment_run_manifest_audit_trail(tmp_path: Path):
         snapshot_date="2026-11-29",
         requested_snapshot_date="2026-11-30",
     )
+    strike_gex["underlying_asof_utc"] = "2026-11-30T12:00:00+00:00"
+    strike_gex["chain_fetched_at_utc"] = "2026-11-30T18:00:00+00:00"
+    strike_gex["quote_oi_coverage_pct"] = 87.5
 
     record = build_enrichment_run_record(
         target_symbol="XAUUSD",
@@ -280,6 +283,10 @@ def test_enrichment_run_manifest_audit_trail(tmp_path: Path):
     assert bool(audit_df["is_fallback_snapshot"].iloc[0]) is True
     assert float(audit_df["total_open_interest"].iloc[0]) == 1600.0
     assert audit_df["status"].iloc[0] == "SUCCESS"
+    assert audit_df["underlying_asof_utc"].iloc[0] == "2026-11-30T12:00:00+00:00"
+    assert audit_df["chain_fetched_at_utc"].iloc[0] == "2026-11-30T18:00:00+00:00"
+    assert audit_df["quote_oi_coverage_pct"].iloc[0] == pytest.approx(87.5)
+    assert float(audit_df["underlying_age_hours"].iloc[0]) >= 0.0
 
 
 def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -615,4 +622,91 @@ def test_proxy_spot_fetch_falls_back_to_fresh_history_when_fast_quote_is_stale()
     )
     assert price == pytest.approx(101.0)
     assert source_time == pd.Timestamp(now - timedelta(minutes=10))
+
+
+def test_ingestion_validator_uses_open_interest_weighted_quote_coverage():
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    df = _valid_live_snapshot(now)
+    # Only the smaller call OI line has a valid bid/ask; 33.3% of total OI is covered.
+    df.loc[df["option_type"] == "PUT", ["bid", "ask"]] = [0.0, 0.0]
+    report = validate_ingestion_snapshot(df, now_utc=now)
+    assert not report.is_valid
+    assert any("valid bid-ask quote" in error for error in report.errors)
+
+    # Last-trade timestamps are intentionally not required to validate the bid/ask shape.
+    valid = _valid_live_snapshot(now)
+    report = validate_ingestion_snapshot(valid, now_utc=now)
+    assert report.is_valid, report.errors
+
+
+def test_gold_basis_helper_never_infers_spot_from_gld_multiplier(monkeypatch: pytest.MonkeyPatch):
+    import ingest.cme_gold_fetcher as gold_mod
+
+    now = pd.Timestamp.now(tz="UTC")
+
+    def fake_close(symbol: str):
+        return (2000.0, now) if symbol == "GC=F" else (180.0, now)
+
+    monkeypatch.setattr(gold_mod, "_latest_close", fake_close)
+    uncalibrated = gold_mod.get_live_gold_basis()
+    assert uncalibrated.gc_front_price == pytest.approx(2000.0)
+    assert uncalibrated.gld_price == pytest.approx(180.0)
+    assert uncalibrated.xau_spot_est is None
+    assert uncalibrated.gc_minus_xau_basis is None
+    assert uncalibrated.gld_to_xau_ratio is None
+
+    calibrated = gold_mod.get_live_gold_basis(manual_gc_minus_xau_basis=12.5)
+    assert calibrated.xau_spot_est == pytest.approx(1987.5)
+    assert calibrated.gc_minus_xau_basis == pytest.approx(12.5)
+    assert calibrated.gld_to_xau_ratio == pytest.approx(1987.5 / 180.0)
+
+
+def test_xau_proxy_calibration_requires_explicit_basis_or_broker_override(monkeypatch: pytest.MonkeyPatch):
+    import enrich.proxy_mapper as proxy_mod
+
+    prices = {"GLD": 180.0, "GC=F": 2000.0, "^NDX": 25000.0}
+    monkeypatch.setattr(proxy_mod, "_latest_close", lambda symbol: prices.get(symbol))
+
+    with pytest.raises(RuntimeError, match="requires a broker spot override"):
+        proxy_mod.fetch_live_calibration(
+            target_symbol="XAUUSD",
+            proxy_symbol="GLD",
+            futures_symbol="GC=F",
+        )
+
+    manual = proxy_mod.fetch_live_calibration(
+        target_symbol="XAUUSD",
+        proxy_symbol="GLD",
+        futures_symbol="GC=F",
+        fallback_gold_basis=12.5,
+    )
+    assert manual.broker_spot == pytest.approx(1987.5)
+    assert manual.futures_basis == pytest.approx(12.5)
+
+    broker = proxy_mod.fetch_live_calibration(
+        target_symbol="XAUUSD",
+        proxy_symbol="GLD",
+        broker_spot_override=1980.0,
+        futures_symbol="GC=F",
+    )
+    assert broker.broker_spot == pytest.approx(1980.0)
+    assert broker.futures_basis == pytest.approx(20.0)
+
+
+def test_cme_csv_translation_requires_explicit_basis(tmp_path: Path):
+    from ingest.cme_gold_fetcher import load_cme_gold_options_csv
+
+    csv_file = tmp_path / "cme.csv"
+    pd.DataFrame(
+        [{"strike": 2000.0, "option_type": "CALL", "open_interest": 100, "gamma": 0.01, "gc_front_price": 2010.0}]
+    ).to_csv(csv_file, index=False)
+
+    uncalibrated = load_cme_gold_options_csv(csv_file)
+    assert pd.isna(uncalibrated["xau_strike"].iloc[0])
+    assert pd.isna(uncalibrated["cme_gex_usd"].iloc[0])
+    assert uncalibrated["xau_translation_status"].iloc[0] == "UNAVAILABLE_NO_GC_XAU_BASIS"
+
+    calibrated = load_cme_gold_options_csv(csv_file, gc_minus_xau_basis=10.0)
+    assert calibrated["xau_strike"].iloc[0] == pytest.approx(1990.0)
+    assert calibrated["cme_gex_usd"].iloc[0] > 0
 
