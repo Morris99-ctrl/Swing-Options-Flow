@@ -96,7 +96,7 @@ def _get_proxy_spot(
                 candidate = float(closes.iloc[-1])
                 if np.isfinite(candidate) and candidate > 0:
                     history_price = candidate
-                    history_timestamp = _to_utc_timestamp(history.index[closes.index.get_loc(closes.index[-1])])
+                    history_timestamp = _to_utc_timestamp(closes.index[-1])
     except Exception:
         history_price = None
         history_timestamp = None
