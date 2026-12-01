@@ -1,23 +1,48 @@
-
-
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from datetime import datetime, timezone
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-CME_DIR = BASE_DIR / "data" / "raw" / "cme_gold"
+from config.settings import MAX_FUTURE_TIMESTAMP_SKEW_MINUTES, MAX_UNDERLYING_AGE_HOURS
 
 
-@dataclass
+@dataclass(frozen=True)
 class GoldBasisSnapshot:
     gc_front_price: float | None
     gld_price: float | None
-    xau_spot_est: float
-    gc_minus_xau_basis: float
-    gld_to_xau_ratio: float
+    xau_spot_est: float | None
+    gc_minus_xau_basis: float | None
+    gld_to_xau_ratio: float | None
+    gc_asof_utc: str | None = None
+    gld_asof_utc: str | None = None
+
+
+def _latest_close(ticker_symbol: str) -> tuple[float | None, pd.Timestamp | None]:
+    """Return the last daily close only when its bar timestamp is within the freshness limit."""
+    try:
+        history = yf.Ticker(ticker_symbol).history(period="5d", interval="1d")
+        if history.empty or "Close" not in history:
+            return None, None
+        closes = pd.to_numeric(history["Close"], errors="coerce").dropna()
+        if closes.empty:
+            return None, None
+        price = float(closes.iloc[-1])
+        asof = pd.to_datetime(closes.index[-1], errors="coerce", utc=True)
+        if not np.isfinite(price) or price <= 0 or pd.isna(asof):
+            return None, None
+
+        now = pd.Timestamp.now(tz="UTC")
+        age_hours = (now - asof).total_seconds() / 3600.0
+        if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
+            return None, None
+        if age_hours > MAX_UNDERLYING_AGE_HOURS:
+            return None, None
+        return price, pd.Timestamp(asof)
+    except Exception:
+        return None, None
 
 
 def get_live_gold_basis(
@@ -25,58 +50,60 @@ def get_live_gold_basis(
     manual_gc_minus_xau_basis: float | None = None,
 ) -> GoldBasisSnapshot:
     """
-    Fetches latest `GC=F` and `GLD` prices and computes a clean futures-to-spot basis
-    so roll/carry drift doesn't skew strike translation.
+    Fetch fresh GC and GLD daily references.
+
+    GC futures are not silently treated as spot. An XAU spot estimate is produced
+    only from an explicit broker spot or an explicitly supplied manual GC-minus-XAU
+    basis. GLD is never multiplied by a hard-coded factor to fabricate spot gold.
     """
-    gc_px: float | None = None
-    gld_px: float | None = None
-
-    try:
-        gc_hist = yf.Ticker("GC=F").history(period="5d", interval="1d")
-        if not gc_hist.empty and "Close" in gc_hist and not gc_hist["Close"].dropna().empty:
-            gc_px = float(gc_hist["Close"].dropna().iloc[-1])
-    except Exception:
-        gc_px = None
-
-    try:
-        gld_hist = yf.Ticker("GLD").history(period="5d", interval="1d")
-        if not gld_hist.empty and "Close" in gld_hist and not gld_hist["Close"].dropna().empty:
-            gld_px = float(gld_hist["Close"].dropna().iloc[-1])
-    except Exception:
-        gld_px = None
-
-    if manual_gc_minus_xau_basis is not None:
-        basis = float(manual_gc_minus_xau_basis)
-    elif gc_px is not None and broker_xau_spot is not None:
-        basis = round(gc_px - float(broker_xau_spot), 2)
-    else:
-        basis = 0.0
+    gc_px, gc_asof = _latest_close("GC=F")
+    gld_px, gld_asof = _latest_close("GLD")
 
     if broker_xau_spot is not None:
-        xau_spot = float(broker_xau_spot)
-    elif gc_px is not None:
-        xau_spot = round(gc_px - basis, 2)
-    elif gld_px is not None:
-        xau_spot = round(gld_px * 11.05, 2)
+        broker_spot = float(broker_xau_spot)
+        if not np.isfinite(broker_spot) or broker_spot <= 0:
+            raise ValueError("broker_xau_spot must be finite and positive.")
+        xau_spot: float | None = broker_spot
+        basis = round(gc_px - broker_spot, 2) if gc_px is not None else None
+    elif manual_gc_minus_xau_basis is not None:
+        basis = float(manual_gc_minus_xau_basis)
+        if not np.isfinite(basis):
+            raise ValueError("manual_gc_minus_xau_basis must be finite.")
+        if gc_px is None:
+            xau_spot = None
+        else:
+            xau_spot = round(gc_px - basis, 2)
     else:
-        xau_spot = 0.0
+        basis = None
+        xau_spot = None
 
-    ratio = round(xau_spot / gld_px, 4) if (gld_px and gld_px > 0 and xau_spot > 0) else 11.05
+    if xau_spot is not None and xau_spot <= 0:
+        raise ValueError("The resulting XAU spot estimate is non-positive; check the supplied basis.")
+
+    ratio = (
+        round(xau_spot / gld_px, 4)
+        if xau_spot is not None and gld_px is not None and gld_px > 0
+        else None
+    )
 
     return GoldBasisSnapshot(
         gc_front_price=round(gc_px, 2) if gc_px is not None else None,
         gld_price=round(gld_px, 2) if gld_px is not None else None,
-        xau_spot_est=xau_spot,
+        xau_spot_est=round(xau_spot, 2) if xau_spot is not None else None,
         gc_minus_xau_basis=basis,
         gld_to_xau_ratio=ratio,
+        gc_asof_utc=gc_asof.isoformat() if gc_asof is not None else None,
+        gld_asof_utc=gld_asof.isoformat() if gld_asof is not None else None,
     )
 
 
-def load_cme_gold_options_csv(csv_path: Path, gc_minus_xau_basis: float = 0.0) -> pd.DataFrame:
+def load_cme_gold_options_csv(csv_path: Path, gc_minus_xau_basis: float | None = None) -> pd.DataFrame:
     """
-    Loads a COMEX `GC` / `OG` options settlement/OI CSV with columns:
-    `strike, option_type, open_interest, gamma` (and optional `volume`, `iv`).
-    Translates `GC` futures strikes to `XAUUSD` spot equivalents by subtracting `gc_minus_xau_basis`.
+    Load a COMEX GC/OG options settlement/OI CSV.
+
+    Translation into XAUUSD space requires an explicit GC-minus-XAU basis.
+    Without that basis, raw futures strikes remain available but no spot strikes
+    or spot-space GEX values are fabricated.
     """
     if not csv_path.exists():
         return pd.DataFrame()
@@ -88,18 +115,35 @@ def load_cme_gold_options_csv(csv_path: Path, gc_minus_xau_basis: float = 0.0) -
 
     out = df.copy()
     out["gc_strike"] = pd.to_numeric(out["strike"], errors="coerce")
-    out["xau_strike"] = (out["gc_strike"] - float(gc_minus_xau_basis)).round(2)
     out["option_type"] = out["option_type"].astype(str).str.upper().str.strip()
-    out["open_interest"] = pd.to_numeric(out["open_interest"], errors="coerce").fillna(0.0)
+    out["open_interest"] = pd.to_numeric(out["open_interest"], errors="coerce")
+
+    if gc_minus_xau_basis is None:
+        out["xau_strike"] = np.nan
+        out["cme_gex_usd"] = np.nan
+        out["xau_translation_status"] = "UNAVAILABLE_NO_GC_XAU_BASIS"
+        return out
+
+    basis = float(gc_minus_xau_basis)
+    if not np.isfinite(basis):
+        raise ValueError("gc_minus_xau_basis must be finite.")
+    out["xau_strike"] = (out["gc_strike"] - basis).round(2)
 
     if "gamma" in out.columns and "gc_front_price" in out.columns:
-        gc_p = pd.to_numeric(out["gc_front_price"], errors="coerce").fillna(0.0)
-        g_val = pd.to_numeric(out["gamma"], errors="coerce").fillna(0.0)
-        sign = out["option_type"].map({"CALL": 1.0, "PUT": -1.0}).fillna(0.0)
-        # 100 oz per COMEX contract * Gamma * Spot^2 * 0.01 (1% move)
-        out["cme_gex_usd"] = sign * g_val * out["open_interest"] * 100.0 * (gc_p ** 2) * 0.01
+        gc_p = pd.to_numeric(out["gc_front_price"], errors="coerce")
+        g_val = pd.to_numeric(out["gamma"], errors="coerce")
+        oi = out["open_interest"]
+        sign = out["option_type"].map({"CALL": 1.0, "C": 1.0, "PUT": -1.0, "P": -1.0})
+        valid = (
+            gc_p.notna() & (gc_p > 0) & g_val.notna() & (g_val > 0)
+            & oi.notna() & (oi >= 0) & sign.notna()
+        )
+        out["cme_gex_usd"] = np.where(
+            valid,
+            sign.fillna(0.0) * g_val.fillna(0.0) * oi.fillna(0.0) * 100.0 * (gc_p.fillna(0.0) ** 2) * 0.01,
+            np.nan,
+        )
     else:
-        out["cme_gex_usd"] = 0.0
-
+        out["cme_gex_usd"] = np.nan
+    out["xau_translation_status"] = "MANUAL_BASIS_APPLIED"
     return out
-
