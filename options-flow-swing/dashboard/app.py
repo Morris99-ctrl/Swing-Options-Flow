@@ -945,11 +945,20 @@ if (
     st.info("Refresh market data before using the dashboard.")
     st.stop()
 
+quote_coverage_pct = (
+    float(pd.to_numeric(strike_gex["quote_oi_coverage_pct"], errors="coerce").dropna().iloc[0])
+    if "quote_oi_coverage_pct" in strike_gex.columns
+    and not pd.to_numeric(strike_gex["quote_oi_coverage_pct"], errors="coerce").dropna().empty
+    else 0.0
+)
 st.caption(
     f"Validated profile · underlying bar age {underlying_age_hours:.1f}h · "
     f"option-chain download age {chain_fetch_age_hours:.1f}h · "
+    f"valid bid/ask coverage {quote_coverage_pct:.1f}% of OI · "
     f"underlying as-of {underlying_times.min().isoformat()}"
 )
+if quote_coverage_pct < 80.0:
+    st.warning("Bid/ask coverage is below 80% of open interest. Treat quote-dependent interpretations cautiously.")
 st.info(
     "Provider limitation: Yahoo Finance does not supply a reliable per-contract bid/ask update timestamp here. "
     "The chain timestamp records when PulseFlow downloaded the response, not when every option quote last changed; "
