@@ -464,9 +464,11 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
             now_utc = pd.Timestamp.now(tz="UTC")
             underlying_age = (now_utc - underlying_times.min()).total_seconds() / 3600.0
             chain_age = (now_utc - chain_times.min()).total_seconds() / 3600.0
+            underlying_future_age = (now_utc - underlying_times.max()).total_seconds() / 3600.0
+            chain_future_age = (now_utc - chain_times.max()).total_seconds() / 3600.0
             future_limit_hours = MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0
-            if underlying_age < -future_limit_hours or chain_age < -future_limit_hours:
-                logger.error("[%s] Snapshot source timestamp is in the future; refusing profile.", target_symbol)
+            if underlying_future_age < -future_limit_hours or chain_future_age < -future_limit_hours:
+                logger.error("[%s] Snapshot contains a source timestamp in the future; refusing profile.", target_symbol)
                 continue
             if underlying_age > MAX_CHAIN_AGE_HOURS or chain_age > MAX_CHAIN_AGE_HOURS:
                 logger.error(
