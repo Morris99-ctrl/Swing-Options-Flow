@@ -301,6 +301,18 @@ def save_contracts_to_storage(
     for column in ("last_trade_date_utc", "underlying_asof_utc", "chain_fetched_at_utc"):
         storage_df[column] = pd.to_datetime(storage_df[column], errors="coerce", utc=True)
 
+    quality_report = validate_ingestion_snapshot(
+        storage_df,
+        now_utc=pd.Timestamp.now(tz="UTC"),
+        max_underlying_age_hours=MAX_UNDERLYING_AGE_HOURS,
+        max_future_timestamp_skew_minutes=MAX_FUTURE_TIMESTAMP_SKEW_MINUTES,
+    )
+    if not quality_report.is_valid:
+        raise DataQualityError(
+            "Refusing to persist an untrusted option-chain snapshot: "
+            + "; ".join(quality_report.errors)
+        )
+
     snap = str(storage_df["snapshot_date"].iloc[0])
     if storage_df["snapshot_date"].astype(str).nunique() != 1:
         raise DataQualityError("A storage write must contain exactly one snapshot date.")
