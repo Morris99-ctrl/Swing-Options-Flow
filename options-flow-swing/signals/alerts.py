@@ -179,7 +179,10 @@ def format_daily_swing_brief(summary: SwingLevelSummary, alerts: list[SwingAlert
         for a in alerts:
             lines.append(f"- [{a.severity}] {a.message}")
     else:
-        lines.append("\n✅ No immediate threshold breaches; monitor swing levels.")
+        lines.append(
+            f"\n✅ No immediate threshold breaches for {summary.target_symbol} in this snapshot; "
+            "monitor swing levels."
+        )
     return "\n".join(lines)
 
 def send_telegram_alert(text: str, bot_token: str | None = None, chat_id: str | None = None) -> bool:
