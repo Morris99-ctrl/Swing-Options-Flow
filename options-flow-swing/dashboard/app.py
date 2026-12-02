@@ -361,7 +361,7 @@ def render_sleek_header_and_kpis(
     html = textwrap.dedent(
         f"""
         <div class="hero-shell">
-          <div class="hero-title">Swing Options Flow Terminal · {summary.target_symbol}</div>
+          <div class="hero-title">Swing Options Flow Terminal · {("Gold Options Proxy" if summary.target_symbol == "XAUUSD" else summary.target_symbol)}</div>
           <div class="hero-sub">
             DTE-Weighted GEX, ΔOI &amp; Skew via <b>{summary.proxy_symbol}</b> ·
             mapped reference: <b>{summary.reference_symbol}</b> · Snapshot: <b>{summary.snapshot_date}</b> ·
@@ -404,6 +404,16 @@ def render_sleek_header_and_kpis(
         """
     ).strip()
     st.markdown(html, unsafe_allow_html=True)
+    if summary.target_symbol == "XAUUSD":
+        st.warning(
+            f"Gold levels are GLD-option-derived {summary.reference_symbol} futures equivalents, not "
+            "XAUUSD spot prices or COMEX GC options positioning. Manually translate them using your "
+            "contemporaneous broker GC−XAUUSD difference."
+        )
+        st.caption(
+            f"GC bar end: {summary.reference_asof_utc} ({summary.reference_age_minutes:.1f} minutes old) · "
+            f"GLD bar end: {summary.proxy_asof_utc} ({summary.proxy_age_minutes:.1f} minutes old)"
+        )
 
 
 def render_3d_strike_ladder(
@@ -1257,6 +1267,8 @@ with tab_alerts:
     brief_text = format_daily_swing_brief(summary, alerts)
 
     st.subheader("Daily Swing Brief Preview")
+    if selected_symbol == "XAUUSD":
+        st.caption("These are GLD-option-derived GC futures-equivalent levels, not XAUUSD spot or COMEX GC options GEX.")
     st.markdown(brief_text)
 
     if alerts:
