@@ -354,6 +354,7 @@ def render_sleek_header_and_kpis(
     is_pos = swing_gex_m >= 0
     gex_class = "accent-pos" if is_pos else "accent-neg"
     gex_mode = f"{'Positive' if is_pos else 'Negative'} · Swing GEX ${swing_gex_m:,.2f}M"
+    gex_source_label = "GLD Proxy " if summary.target_symbol == "XAUUSD" else ""
     rr_str = f"{skew.rr_25d:+.2%}" if skew.rr_25d is not None else "N/A"
 
     st.markdown(SLEEK_3D_STYLES, unsafe_allow_html=True)
@@ -375,7 +376,7 @@ def render_sleek_header_and_kpis(
             <div class="card-sub">{summary.proxy_symbol} {summary.proxy_spot:,.2f} · ×{summary.conversion_ratio:.4f}</div>
           </div>
           <div class="glossy-card">
-            <div class="card-label">Raw Net GEX ($M / 1%)</div>
+            <div class="card-label">{gex_source_label}Net GEX ($M / 1%)</div>
             <div class="card-value {gex_class}">${summary.total_net_gex_m:,.2f}M</div>
             <div class="card-sub {gex_class}">{gex_mode}</div>
           </div>
@@ -1011,6 +1012,8 @@ tab_gex, tab_3d, tab_oi, tab_bt, tab_alerts, tab_journal = st.tabs(
 with tab_gex:
     plot_gex_col = "swing_gex" if (use_swing_gex and "swing_gex" in strike_gex.columns) else "net_gex"
     plot_gex_label = "DTE-Weighted Swing GEX ($M)" if use_swing_gex else "Raw Net GEX ($M)"
+    if selected_symbol == "XAUUSD":
+        plot_gex_label = "GLD Proxy · " + plot_gex_label
     colors = ["#10b981" if val >= 0 else "#f43f5e" for val in strike_gex[plot_gex_col]]
     fig_gex = go.Figure()
     fig_gex.add_trace(
