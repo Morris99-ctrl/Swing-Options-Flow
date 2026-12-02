@@ -428,7 +428,7 @@ def test_save_contracts_migrates_legacy_parquet_view_and_preserves_history(
 
         rows = con.execute(
             """
-            SELECT snapshot_date, expiration, expiry, strike, open_interest
+            SELECT CAST(snapshot_date AS VARCHAR), expiration, expiry, strike, open_interest
             FROM raw_option_chains
             ORDER BY snapshot_date
             """
