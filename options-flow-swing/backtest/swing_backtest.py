@@ -17,6 +17,7 @@ _DAILY_HISTORY_RETRY_BASE_SECONDS = 1.0
 from config.settings import SWING_INSTRUMENTS
 from enrich.greeks_and_gex import enrich_chain_df, aggregate_strike_gex
 from signals.swing_levels import compute_swing_levels
+from provider_diagnostics import diagnose_provider_failure
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_CHAIN_DIR = BASE_DIR / "data" / "raw" / "options_chains"
@@ -148,28 +149,34 @@ def _fetch_proxy_daily_history(proxy_symbol: str, lookback_period: str = "2y") -
             if attempt >= _DAILY_HISTORY_MAX_ATTEMPTS:
                 break
 
+            diagnostic = diagnose_provider_failure(exc)
             delay_seconds = _DAILY_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
             logger.warning(
                 "Daily history fetch for %s (%s, 1d) failed on attempt %d/%d "
-                "(%s: %s); retrying in %.1fs.",
+                "[failure_category=%s, summary=%s, exception_type=%s]; retrying in %.1fs.",
                 proxy_symbol,
                 lookback_period,
                 attempt,
                 _DAILY_HISTORY_MAX_ATTEMPTS,
+                diagnostic.category,
+                diagnostic.summary,
                 type(exc).__name__,
-                exc,
                 delay_seconds,
             )
             time.sleep(delay_seconds)
 
+    final_diagnostic = diagnose_provider_failure(last_error)
+    error_type = type(last_error).__name__ if last_error is not None else "UnknownError"
     logger.warning(
         "Historical research unavailable for %s (%s, 1d) after %d attempts; "
-        "skipping this research calculation. Last error: %s: %s",
+        "skipping this research calculation. Last failure: "
+        "[failure_category=%s, summary=%s, exception_type=%s].",
         proxy_symbol,
         lookback_period,
         _DAILY_HISTORY_MAX_ATTEMPTS,
-        type(last_error).__name__ if last_error is not None else "UnknownError",
-        last_error,
+        final_diagnostic.category,
+        final_diagnostic.summary,
+        error_type,
     )
     return pd.DataFrame()
 
