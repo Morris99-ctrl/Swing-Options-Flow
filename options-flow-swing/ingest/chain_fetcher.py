@@ -281,6 +281,57 @@ def fetch_proxy_chain(
     return combined
 
 
+def _ensure_raw_option_chains_table(con: duckdb.DuckDBPyConnection) -> None:
+    """Migrate the legacy Parquet-backed view into a physical table when needed.
+
+    Older databases exposed raw_option_chains as a view over the historical
+    Parquet archive. Current ingestion performs transactional row replacement,
+    so it requires a physical table. Materialize the view before writing the
+    incoming Parquet file; keep all source Parquet files untouched.
+    """
+    row = con.execute(
+        """
+        SELECT table_type
+        FROM information_schema.tables
+        WHERE table_schema = 'main' AND table_name = 'raw_option_chains'
+        LIMIT 1
+        """
+    ).fetchone()
+
+    if row is None or str(row[0]).upper() != "VIEW":
+        return
+
+    migration_table = f"_raw_option_chains_migration_{uuid.uuid4().hex}"
+    con.execute("BEGIN TRANSACTION")
+    try:
+        source_count = int(
+            con.execute("SELECT COUNT(*) FROM raw_option_chains").fetchone()[0]
+        )
+        con.execute(
+            f'CREATE TABLE "{migration_table}" AS SELECT * FROM raw_option_chains'
+        )
+        migrated_count = int(
+            con.execute(f'SELECT COUNT(*) FROM "{migration_table}"').fetchone()[0]
+        )
+        if migrated_count != source_count:
+            raise RuntimeError(
+                "raw_option_chains migration row-count mismatch: "
+                f"view={source_count}, table={migrated_count}"
+            )
+
+        con.execute("DROP VIEW raw_option_chains")
+        con.execute(
+            f'ALTER TABLE "{migration_table}" RENAME TO raw_option_chains'
+        )
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+
+
 def save_contracts_to_storage(
     contracts_df: pd.DataFrame,
     target_symbol: str,
@@ -324,6 +375,11 @@ def save_contracts_to_storage(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(db_path))
     try:
+        # Convert the legacy Parquet-backed view before writing the new snapshot.
+        # Otherwise the new temp Parquet file could be included in the view
+        # materialization and counted twice.
+        _ensure_raw_option_chains_table(con)
+
         con.execute(
             """
             CREATE TABLE IF NOT EXISTS raw_option_chains (
