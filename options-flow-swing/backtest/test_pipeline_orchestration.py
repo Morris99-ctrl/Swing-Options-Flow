@@ -102,6 +102,36 @@ def test_pipeline_prepares_all_symbols_before_any_history_or_webhook_side_effect
     assert webhook_calls == []
 
 
+def test_stale_gold_data_logs_pipeline_blocked_summary_and_prevents_partial_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    _, persisted_batches, alert_batches, webhook_calls = _install_core_stubs(monkeypatch)
+
+    stale_reason = (
+        "Aligned GCG27.CMX/GLD bars are stale "
+        "(GC age 46.2m; GLD age 51.2m). Maximum allowed is 20.0m."
+    )
+
+    def fail_gold_level_calculation(profile, symbol: str):
+        if symbol == "XAUUSD":
+            raise RuntimeError(stale_reason)
+        return _summary(symbol)
+
+    monkeypatch.setattr(pipeline, "compute_swing_levels", fail_gold_level_calculation)
+    caplog.set_level(logging.INFO, logger="swing_pipeline")
+
+    assert pipeline.run_eod_pipeline(dispatch_webhooks=True) is False
+    assert (
+        "PIPELINE BLOCKED | stage=level_calculation | instrument=XAUUSD | "
+        f"reason=RuntimeError: {stale_reason}"
+    ) in caplog.text
+    assert "Level calculation failed; refusing the entire alert batch" in caplog.text
+    assert persisted_batches == []
+    assert alert_batches == []
+    assert webhook_calls == []
+
+
 def test_pipeline_optional_research_failure_does_not_invalidate_dispatched_signals(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
