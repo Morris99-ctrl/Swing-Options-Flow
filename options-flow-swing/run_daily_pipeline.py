@@ -133,7 +133,7 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             summary.proxy_age_minutes,
             summary.calibrated_at_utc,
         )
-        log.info("\\n%s", brief)
+        log.info("\n%s", brief)
 
     # External delivery starts only after every instrument is prepared and both histories are committed.
     if dispatch_webhooks:
