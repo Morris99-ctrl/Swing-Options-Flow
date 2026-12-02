@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 import logging
+import time
+import warnings
 logger = logging.getLogger(__name__)
+
+_DAILY_HISTORY_MAX_ATTEMPTS = 3
+_DAILY_HISTORY_RETRY_BASE_SECONDS = 1.0
 
 from config.settings import SWING_INSTRUMENTS
 from enrich.greeks_and_gex import enrich_chain_df, aggregate_strike_gex
@@ -71,16 +76,103 @@ def load_historical_chain_snapshots(
 
 def _fetch_proxy_daily_history(proxy_symbol: str, lookback_period: str = "2y") -> pd.DataFrame:
     """
-    Fetches daily OHLCV bars for the proxy ETF and normalizes date index to YYYY-MM-DD.
-    """
-    hist = yf.Ticker(proxy_symbol).history(period=lookback_period, interval="1d")
-    if hist.empty or not {"Open", "High", "Low", "Close"}.issubset(hist.columns):
-        return pd.DataFrame()
+    Fetch daily OHLCV bars with bounded retries for optional historical research.
 
-    df = hist[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"]).copy()
-    df["date_str"] = pd.to_datetime(df.index).tz_localize(None).strftime("%Y-%m-%d")
-    df = df.drop_duplicates(subset=["date_str"]).sort_values("date_str").reset_index(drop=True)
-    return df
+    A failed/empty Yahoo response never becomes a synthetic price series. After
+    three unsuccessful attempts, return an empty frame so the calling research
+    routine can skip its statistic without blocking live signal generation.
+    """
+    last_error: Exception | None = None
+
+    for attempt in range(1, _DAILY_HISTORY_MAX_ATTEMPTS + 1):
+        try:
+            # A fresh Ticker object per attempt avoids reusing instance-local
+            # history state after a transient cookie/session/network failure.
+            # raise_errors=True lets this wrapper retry instead of treating a
+            # provider exception as an ordinary empty result.
+            with warnings.catch_warnings():
+                # yfinance 1.x deprecates this compatibility argument but still
+                # supports it. Suppress only that known deprecation warning.
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*raise_errors.*deprecated.*",
+                    category=DeprecationWarning,
+                )
+                hist = yf.Ticker(proxy_symbol).history(
+                    period=lookback_period,
+                    interval="1d",
+                    raise_errors=True,
+                )
+
+            required_columns = {"Open", "High", "Low", "Close", "Volume"}
+            if hist is None or hist.empty:
+                raise RuntimeError("Yahoo returned an empty daily history response.")
+            missing_columns = required_columns.difference(hist.columns)
+            if missing_columns:
+                raise RuntimeError(
+                    "Yahoo daily history response is missing required columns: "
+                    + ", ".join(sorted(missing_columns))
+                )
+
+            df = hist[["Open", "High", "Low", "Close", "Volume"]].dropna(
+                subset=["Close"]
+            ).copy()
+            if df.empty:
+                raise RuntimeError("Yahoo daily history contained no valid closing prices.")
+
+            df["date_str"] = (
+                pd.to_datetime(df.index)
+                .tz_localize(None)
+                .strftime("%Y-%m-%d")
+            )
+            df = (
+                df.drop_duplicates(subset=["date_str"])
+                .sort_values("date_str")
+                .reset_index(drop=True)
+            )
+            if df.empty:
+                raise RuntimeError("Yahoo daily history was empty after date normalization.")
+
+            if attempt > 1:
+                logger.info(
+                    "Recovered %s daily history (%s) on attempt %d/%d.",
+                    proxy_symbol,
+                    lookback_period,
+                    attempt,
+                    _DAILY_HISTORY_MAX_ATTEMPTS,
+                )
+            return df
+
+        except Exception as exc:
+            last_error = exc
+            if attempt >= _DAILY_HISTORY_MAX_ATTEMPTS:
+                break
+
+            delay_seconds = _DAILY_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+            logger.warning(
+                "Daily history fetch for %s (%s, 1d) failed on attempt %d/%d "
+                "(%s: %s); retrying in %.1fs.",
+                proxy_symbol,
+                lookback_period,
+                attempt,
+                _DAILY_HISTORY_MAX_ATTEMPTS,
+                type(exc).__name__,
+                exc,
+                delay_seconds,
+            )
+            time.sleep(delay_seconds)
+
+    logger.warning(
+        "Historical research unavailable for %s (%s, 1d) after %d attempts; "
+        "skipping this research calculation. Last error: %s: %s",
+        proxy_symbol,
+        lookback_period,
+        _DAILY_HISTORY_MAX_ATTEMPTS,
+        type(last_error).__name__ if last_error is not None else "UnknownError",
+        last_error,
+    )
+    return pd.DataFrame()
+
 
 def _is_fallback_snapshot(chain_df: pd.DataFrame, snap_date: str) -> bool:
     """Detects whether a chain snapshot came from a fallback date rather than the requested date."""
