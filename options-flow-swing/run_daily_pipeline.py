@@ -43,6 +43,34 @@ logging.basicConfig(
 log = logging.getLogger("swing_pipeline")
 
 
+def _format_alert_batch_status(prepared: dict[str, tuple[object, list, str]]) -> str:
+    """Summarize triggered alerts and explicitly name instruments with no triggers."""
+    triggered: list[str] = []
+    no_threshold_breaches: list[str] = []
+
+    for symbol, (_, alerts, _) in prepared.items():
+        if not alerts:
+            no_threshold_breaches.append(symbol)
+            continue
+
+        severity_counts: dict[str, int] = {}
+        for alert in alerts:
+            severity = str(getattr(alert, "severity", "UNKNOWN")).upper()
+            severity_counts[severity] = severity_counts.get(severity, 0) + 1
+
+        severity_summary = ",".join(
+            f"{severity}={count}" for severity, count in sorted(severity_counts.items())
+        )
+        triggered.append(f"{symbol}:{len(alerts)}[{severity_summary}]")
+
+    triggered_label = ";".join(triggered) if triggered else "none"
+    no_threshold_label = ",".join(no_threshold_breaches) if no_threshold_breaches else "none"
+    return (
+        f"Alert batch status: triggered=[{triggered_label}]; "
+        f"no_threshold_breaches=[{no_threshold_label}]"
+    )
+
+
 def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     """Run the EOD pipeline; only core data, preparation, or persistence failures invalidate signals."""
     run_start_utc = datetime.now(timezone.utc).isoformat()
