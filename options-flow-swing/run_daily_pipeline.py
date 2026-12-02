@@ -11,7 +11,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backtest.paper_journal import evaluate_open_trades_against_proxy, log_daily_signal_snapshot
+from backtest.paper_journal import evaluate_open_trades_against_proxy, log_daily_signal_snapshots
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
 from config.settings import SWING_INSTRUMENTS
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
@@ -44,7 +44,7 @@ log = logging.getLogger("swing_pipeline")
 
 
 def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
-    """Run the pipeline and return False whenever fresh, complete data is not available."""
+    """Run the EOD pipeline; only core data, preparation, or persistence failures invalidate signals."""
     run_start_utc = datetime.now(timezone.utc).isoformat()
     log.info("Starting EOD Swing Options Flow Pipeline (%s)", run_start_utc)
 
@@ -92,48 +92,74 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             log.exception("[%s] Level calculation failed; refusing the entire alert batch.", symbol)
             return False
 
-    processing_failed = False
+    # Phase 1: prepare every brief and alert before creating any persistent or external side effects.
+    prepared: dict[str, tuple[object, list, str]] = {}
+    batch_alerts = []
     for symbol, summary in summaries.items():
         try:
-            log.info(
-                "[%s] Calibration audit: method=%s reference_symbol=%s reference_price=%.2f "
-                "proxy_spot=%.2f ratio=%.6f reference_asof_utc=%s reference_age_minutes=%s "
-                "proxy_asof_utc=%s proxy_age_minutes=%s calibrated_at_utc=%s",
-                symbol,
-                summary.calibration_method,
-                summary.reference_symbol,
-                summary.broker_spot_est,
-                summary.proxy_spot,
-                summary.conversion_ratio,
-                summary.reference_asof_utc,
-                summary.reference_age_minutes,
-                summary.proxy_asof_utc,
-                summary.proxy_age_minutes,
-                summary.calibrated_at_utc,
-            )
-            log_daily_signal_snapshot(summary)
-
             alerts = evaluate_swing_alerts(summary)
-            if alerts:
-                log_alerts(alerts)
-
             brief = format_daily_swing_brief(summary, alerts)
-            log.info("\n%s", brief)
+            prepared[symbol] = (summary, alerts, brief)
+            batch_alerts.extend(alerts)
+        except Exception:
+            log.exception(
+                "[%s] Signal preparation failed; refusing to persist history or dispatch any part of the batch.",
+                symbol,
+            )
+            return False
 
-            if dispatch_webhooks:
-                if send_telegram_alert(brief):
-                    log.info("[%s] Telegram swing brief sent.", symbol)
-                else:
-                    log.warning("[%s] Telegram swing brief was not confirmed as delivered.", symbol)
-                if send_discord_alert(brief):
-                    log.info("[%s] Discord swing brief sent.", symbol)
-                else:
-                    log.warning("[%s] Discord swing brief was not confirmed as delivered.", symbol)
+    # Phase 2: commit the complete signal and alert histories before dispatching webhooks.
+    try:
+        log_daily_signal_snapshots([item[0] for item in prepared.values()])
+        log_alerts(batch_alerts)
+    except Exception:
+        log.exception("Signal-history persistence failed; refusing webhook dispatch.")
+        return False
 
+    for symbol, (summary, alerts, brief) in prepared.items():
+        log.info(
+            "[%s] Calibration audit: method=%s reference_symbol=%s reference_price=%.2f "
+            "proxy_spot=%.2f ratio=%.6f reference_asof_utc=%s reference_age_minutes=%s "
+            "proxy_asof_utc=%s proxy_age_minutes=%s calibrated_at_utc=%s",
+            symbol,
+            summary.calibration_method,
+            summary.reference_symbol,
+            summary.broker_spot_est,
+            summary.proxy_spot,
+            summary.conversion_ratio,
+            summary.reference_asof_utc,
+            summary.reference_age_minutes,
+            summary.proxy_asof_utc,
+            summary.proxy_age_minutes,
+            summary.calibrated_at_utc,
+        )
+        log.info("\\n%s", brief)
+
+    # External delivery starts only after every instrument is prepared and both histories are committed.
+    if dispatch_webhooks:
+        for symbol, (_, _, brief) in prepared.items():
+            if send_telegram_alert(brief):
+                log.info("[%s] Telegram swing brief sent.", symbol)
+            else:
+                log.warning("[%s] Telegram swing brief was not confirmed as delivered.", symbol)
+            if send_discord_alert(brief):
+                log.info("[%s] Discord swing brief sent.", symbol)
+            else:
+                log.warning("[%s] Discord swing brief was not confirmed as delivered.", symbol)
+
+    # Historical backtests are supplementary research. Their failure must not invalidate live signals.
+    for symbol, (summary, _, _) in prepared.items():
+        try:
             reg_stats = run_swing_regime_backtest(symbol, horizon_days=5)
             if reg_stats:
                 log.info("[%s] 5D Regime Research: %s", symbol, asdict(reg_stats))
+        except Exception:
+            log.exception(
+                "[%s] Optional 5D regime research failed; live signal batch remains valid.",
+                symbol,
+            )
 
+        try:
             put_stats = evaluate_historical_wall_reactions(
                 target_symbol=symbol,
                 wall_strike_proxy=summary.put_wall_proxy,
@@ -143,10 +169,11 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             )
             if put_stats:
                 log.info("[%s] Historical Put-Wall Research: %s", symbol, asdict(put_stats))
-
         except Exception:
-            processing_failed = True
-            log.exception("[%s] Failed processing swing levels.", symbol)
+            log.exception(
+                "[%s] Optional historical Put-Wall research failed; live signal batch remains valid.",
+                symbol,
+            )
 
     # Paper-journal MTM is informational and does not change the signal status.
     try:
