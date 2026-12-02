@@ -353,7 +353,7 @@ def test_save_contracts_migrates_legacy_parquet_view_and_preserves_history(
                 "symbol": "XAUUSD",
                 "proxy_symbol": "GLD",
                 "snapshot_date": "2026-11-29",
-                "expiration": "2026-12-18",
+                "expiry": "2026-12-18",
                 "dte": 19,
                 "option_type": "CALL",
                 "strike": 330.0,
@@ -428,14 +428,14 @@ def test_save_contracts_migrates_legacy_parquet_view_and_preserves_history(
 
         rows = con.execute(
             """
-            SELECT snapshot_date, strike, open_interest
+            SELECT snapshot_date, expiration, expiry, strike, open_interest
             FROM raw_option_chains
             ORDER BY snapshot_date
             """
         ).fetchall()
         assert rows == [
-            ("2026-11-29", 330.0, 900.0),
-            ("2026-11-30", 335.0, 1200.0),
+            ("2026-11-29", "2026-12-18", "2026-12-18", 330.0, 900.0),
+            ("2026-11-30", "2026-12-18", "2026-12-18", 335.0, 1200.0),
         ]
     finally:
         con.close()
