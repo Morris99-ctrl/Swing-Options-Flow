@@ -48,4 +48,4 @@ jobs:
 
       - name: Run data-pipeline regression tests
         working-directory: repository/options-flow-swing
-        run: python -m pytest backtest/test_pipeline_quality.py -q
+        run: python -m pytest backtest -q
