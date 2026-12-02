@@ -7,15 +7,13 @@ import pandas as pd
 import yfinance as yf
 
 from config.settings import (
+    GOLD_REFERENCE_BAR_MINUTES,
+    GOLD_REFERENCE_INTERVAL,
     MAX_FUTURE_TIMESTAMP_SKEW_MINUTES,
-    MAX_GC_XAU_BASIS_AGE_MINUTES,
-    MAX_GC_XAU_BASIS_FUTURES_SKEW_MINUTES,
-    MAX_FUTURES_CALIBRATION_BAR_AGE_MINUTES,
+    MAX_GOLD_REFERENCE_BAR_AGE_MINUTES,
+    MAX_GOLD_REFERENCE_PAIR_SKEW_MINUTES,
     MAX_UNDERLYING_AGE_HOURS,
 )
-
-_FUTURES_CALIBRATION_INTERVAL = "5m"
-_FUTURES_CALIBRATION_BAR_MINUTES = 5
 
 
 def _utc_timestamp(value: datetime | pd.Timestamp | None = None) -> pd.Timestamp:
@@ -56,87 +54,156 @@ def _latest_close(
     return None
 
 
-def _latest_completed_futures_close(
+def _completed_intraday_bars(
     ticker: str,
     *,
     now_utc: datetime | pd.Timestamp | None = None,
-    max_age_minutes: float = MAX_FUTURES_CALIBRATION_BAR_AGE_MINUTES,
-) -> tuple[float, pd.Timestamp]:
+) -> pd.DataFrame:
     """
-    Fetch the latest completed 5-minute futures bar.
+    Return completed 5-minute close bars keyed by candle-end UTC time.
 
-    Yahoo labels intraday candles by their bar-start timestamp. The source
-    timestamp returned here is therefore the bar-end time (start + 5 minutes).
-    An in-progress candle is never used, and there is deliberately no hourly or
-    daily fallback for XAUUSD calibration.
+    Yahoo's intraday index labels each candle with its start time. We add the
+    interval duration, exclude candles that have not yet completed, and preserve
+    the real bar-end time for cross-instrument matching and audit.
     """
     now = _utc_timestamp(now_utc)
     try:
-        hist = yf.Ticker(ticker).history(
+        history = yf.Ticker(ticker).history(
             period="2d",
-            interval=_FUTURES_CALIBRATION_INTERVAL,
+            interval=GOLD_REFERENCE_INTERVAL,
             auto_adjust=False,
         )
     except Exception as exc:
-        raise RuntimeError(f"Failed to fetch {_FUTURES_CALIBRATION_INTERVAL} futures history for {ticker}: {exc}") from exc
+        raise RuntimeError(f"Failed to fetch {GOLD_REFERENCE_INTERVAL} bars for {ticker}: {exc}") from exc
 
-    if hist.empty or "Close" not in hist.columns:
-        raise RuntimeError(f"No {_FUTURES_CALIBRATION_INTERVAL} futures history returned for {ticker}; refusing XAUUSD calibration.")
+    if history.empty or "Close" not in history.columns:
+        raise RuntimeError(f"No {GOLD_REFERENCE_INTERVAL} bars returned for {ticker}.")
 
-    bar_starts = pd.to_datetime(hist.index, errors="coerce", utc=True)
-    closes = pd.to_numeric(hist["Close"], errors="coerce")
-    bars = pd.DataFrame({"bar_start_utc": bar_starts, "close": closes.to_numpy()})
-    bars = bars.dropna(subset=["bar_start_utc", "close"])
+    starts = pd.to_datetime(history.index, errors="coerce", utc=True)
+    closes = pd.to_numeric(history["Close"], errors="coerce")
+    bars = pd.DataFrame(
+        {
+            "bar_start_utc": starts,
+            "close": closes.to_numpy(),
+        }
+    ).dropna(subset=["bar_start_utc", "close"])
+
     bars = bars[np.isfinite(bars["close"]) & (bars["close"] > 0)].copy()
     if bars.empty:
-        raise RuntimeError(f"No valid positive {_FUTURES_CALIBRATION_INTERVAL} closes returned for {ticker}.")
+        raise RuntimeError(f"No valid positive {GOLD_REFERENCE_INTERVAL} closes returned for {ticker}.")
 
     bars["bar_end_utc"] = bars["bar_start_utc"] + pd.Timedelta(
-        minutes=_FUTURES_CALIBRATION_BAR_MINUTES
+        minutes=GOLD_REFERENCE_BAR_MINUTES
     )
-    completed = bars[bars["bar_end_utc"] <= now].sort_values("bar_end_utc")
-    if completed.empty:
+    bars = bars[bars["bar_end_utc"] <= now]
+    if bars.empty:
         raise RuntimeError(
-            f"No completed {_FUTURES_CALIBRATION_INTERVAL} bar is available for {ticker}; "
-            "the current candle is not eligible for calibration."
+            f"No completed {GOLD_REFERENCE_INTERVAL} bar is available for {ticker}; "
+            "the current candle is not eligible for futures-native mapping."
         )
 
-    latest = completed.iloc[-1]
-    price = float(latest["close"])
-    source_time = pd.Timestamp(latest["bar_end_utc"])
-    age_minutes = (now - source_time).total_seconds() / 60.0
+    return bars[["bar_end_utc", "close"]].drop_duplicates(
+        subset=["bar_end_utc"], keep="last"
+    ).sort_values("bar_end_utc").reset_index(drop=True)
 
-    if age_minutes < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES):
+
+def _latest_aligned_gold_reference(
+    futures_symbol: str,
+    proxy_symbol: str,
+    *,
+    now_utc: datetime | pd.Timestamp | None = None,
+    max_age_minutes: float = MAX_GOLD_REFERENCE_BAR_AGE_MINUTES,
+    max_pair_skew_minutes: float = MAX_GOLD_REFERENCE_PAIR_SKEW_MINUTES,
+) -> tuple[float, float, pd.Timestamp, pd.Timestamp]:
+    """
+    Match GC futures and GLD on the same completed 5-minute candle.
+
+    GC supplies the futures-native reference price; GLD supplies the option
+    underlier price. Their ratio maps GLD option strikes into GC-equivalent
+    price space. This is a GLD-derived proxy mapping, not COMEX GC options GEX.
+    """
+    now = _utc_timestamp(now_utc)
+    futures_bars = _completed_intraday_bars(futures_symbol, now_utc=now).rename(
+        columns={"close": "futures_close", "bar_end_utc": "futures_asof_utc"}
+    )
+    proxy_bars = _completed_intraday_bars(proxy_symbol, now_utc=now).rename(
+        columns={"close": "proxy_close", "bar_end_utc": "proxy_asof_utc"}
+    )
+
+    pairs = pd.merge_asof(
+        futures_bars.sort_values("futures_asof_utc"),
+        proxy_bars.sort_values("proxy_asof_utc"),
+        left_on="futures_asof_utc",
+        right_on="proxy_asof_utc",
+        direction="nearest",
+        tolerance=pd.Timedelta(minutes=max_pair_skew_minutes),
+    ).dropna(subset=["proxy_close", "proxy_asof_utc"])
+
+    if pairs.empty:
         raise RuntimeError(
-            f"Latest completed futures bar for {ticker} is future-dated by {-age_minutes:.1f} minutes."
-        )
-    if age_minutes > max_age_minutes:
-        raise RuntimeError(
-            f"Latest completed {_FUTURES_CALIBRATION_INTERVAL} bar for {ticker} ended at "
-            f"{source_time.isoformat()} and is {age_minutes:.1f} minutes old; maximum allowed is "
-            f"{max_age_minutes:.1f} minutes. Refusing stale futures calibration."
+            f"No timestamp-aligned {futures_symbol}/{proxy_symbol} completed "
+            f"{GOLD_REFERENCE_INTERVAL} bars found within {max_pair_skew_minutes:.1f} minutes. "
+            "Futures-native gold levels are unavailable until both markets have matching data."
         )
 
-    return price, source_time
+    latest = pairs.iloc[-1]
+    futures_price = float(latest["futures_close"])
+    proxy_price = float(latest["proxy_close"])
+    futures_asof = pd.Timestamp(latest["futures_asof_utc"])
+    proxy_asof = pd.Timestamp(latest["proxy_asof_utc"])
+    futures_age = (now - futures_asof).total_seconds() / 60.0
+    proxy_age = (now - proxy_asof).total_seconds() / 60.0
+    pair_skew = abs((futures_asof - proxy_asof).total_seconds()) / 60.0
+
+    if futures_age < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES) or proxy_age < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES):
+        raise RuntimeError("A futures/GLD reference bar is future-dated; refusing futures-native mapping.")
+    if futures_age > max_age_minutes or proxy_age > max_age_minutes:
+        raise RuntimeError(
+            f"Aligned {futures_symbol}/{proxy_symbol} bars are stale "
+            f"(GC age {futures_age:.1f}m; GLD age {proxy_age:.1f}m). "
+            f"Maximum allowed is {max_age_minutes:.1f}m. Refresh during an active, overlapping session."
+        )
+    if pair_skew > max_pair_skew_minutes:
+        raise RuntimeError(
+            f"GC and GLD bar-end timestamps differ by {pair_skew:.1f} minutes; "
+            f"maximum allowed is {max_pair_skew_minutes:.1f} minutes."
+        )
+    if not np.isfinite(futures_price) or futures_price <= 0 or not np.isfinite(proxy_price) or proxy_price <= 0:
+        raise RuntimeError("Invalid GC or GLD price in aligned futures-native reference pair.")
+
+    return futures_price, proxy_price, futures_asof, proxy_asof
 
 
 @dataclass(frozen=True)
 class ProxyCalibration:
     target_symbol: str
     proxy_symbol: str
-    broker_spot: float
+    reference_price: float
     proxy_spot: float
     ratio: float
-    futures_price: float | None = None
-    futures_basis: float | None = None
+    reference_symbol: str
     calibrated_at_utc: str = ""
-    futures_symbol: str | None = None
-    futures_asof_utc: str | None = None
-    futures_age_minutes: float | None = None
-    manual_basis: float | None = None
-    manual_basis_asof_utc: str | None = None
-    manual_basis_age_minutes: float | None = None
+    reference_asof_utc: str | None = None
+    proxy_asof_utc: str | None = None
+    reference_age_minutes: float | None = None
+    proxy_age_minutes: float | None = None
     calibration_method: str = ""
+
+    @property
+    def broker_spot(self) -> float:
+        """Backward-compatible alias; for XAUUSD this is a GC-equivalent, not broker spot."""
+        return self.reference_price
+
+    def proxy_strike_to_broker(self, strike: float | pd.Series | np.ndarray):
+        """Backward-compatible alias for mapping an option strike into reference-price space."""
+        return np.round(strike * self.ratio, 2)
+
+    def proxy_strike_to_reference(self, strike: float | pd.Series | np.ndarray):
+        """Map a GLD/QQQ option strike into the configured reference instrument's price space."""
+        return np.round(strike * self.ratio, 2)
+
+    def broker_to_proxy_strike(self, reference_level: float) -> float:
+        return round(reference_level / self.ratio, 2)
 
 
 def fetch_live_calibration(
@@ -144,156 +211,80 @@ def fetch_live_calibration(
     proxy_symbol: str,
     broker_spot_override: float | None = None,
     futures_symbol: str | None = None,
-    fallback_gold_basis: float | None = None,
-    fallback_gold_basis_asof_utc: str | datetime | pd.Timestamp | None = None,
     now_utc: datetime | pd.Timestamp | None = None,
 ) -> ProxyCalibration:
     """
-    Pull reference prices and return auditable timestamps for broker calibration.
+    Build an auditable reference mapping.
 
-    XAUUSD manual-basis calibration requires:
-    - a completed 5-minute GC futures bar no more than the configured minutes old;
-    - an explicit manual basis and its timezone-aware UTC observation timestamp;
-    - a basis timestamp near the selected futures-bar end time.
+    XAUUSD is represented in explicit GC futures-equivalent price space:
+    GC and GLD must have completed, timestamp-aligned 5-minute bars. No broker
+    spot basis is estimated or applied. Users can translate displayed GC levels
+    manually using their contemporaneous broker GC-XAUUSD difference.
 
-    No hourly/daily futures fallback is permitted for XAUUSD calibration.
+    NAS100 keeps its existing NDX/QQQ reference mapping and optional broker override.
     """
     now = _utc_timestamp(now_utc)
+
+    if target_symbol == "XAUUSD":
+        if broker_spot_override is not None:
+            raise ValueError(
+                "XAUUSD gold levels are futures-native in this mode. Broker spot overrides are disabled; "
+                "translate GC-equivalent levels manually using a contemporaneous broker basis."
+            )
+        if not futures_symbol:
+            raise RuntimeError("XAUUSD futures-native mapping requires an explicit GC contract symbol.")
+
+        futures_price, proxy_spot, futures_asof, proxy_asof = _latest_aligned_gold_reference(
+            futures_symbol,
+            proxy_symbol,
+            now_utc=now,
+        )
+        reference_age = (now - futures_asof).total_seconds() / 60.0
+        proxy_age = (now - proxy_asof).total_seconds() / 60.0
+        ratio = futures_price / proxy_spot
+        return ProxyCalibration(
+            target_symbol=target_symbol,
+            proxy_symbol=proxy_symbol,
+            reference_price=round(futures_price, 2),
+            proxy_spot=round(proxy_spot, 2),
+            ratio=ratio,
+            reference_symbol=futures_symbol,
+            calibrated_at_utc=now.isoformat(),
+            reference_asof_utc=futures_asof.isoformat(),
+            proxy_asof_utc=proxy_asof.isoformat(),
+            reference_age_minutes=round(reference_age, 2),
+            proxy_age_minutes=round(proxy_age, 2),
+            calibration_method="GLD_TO_GC_FUTURES_EQUIVALENT",
+        )
+
     proxy_spot = _latest_close(proxy_symbol, now_utc=now)
     if proxy_spot is None:
         raise RuntimeError(f"Failed to fetch price data for proxy {proxy_symbol}")
 
-    futures_price: float | None = None
-    futures_asof: pd.Timestamp | None = None
-    futures_age_minutes: float | None = None
-    manual_basis: float | None = None
-    manual_basis_asof: pd.Timestamp | None = None
-    manual_basis_age_minutes: float | None = None
-
-    if target_symbol == "XAUUSD" and broker_spot_override is None:
-        if not futures_symbol:
-            raise RuntimeError("XAUUSD manual-basis calibration requires a configured GC futures symbol.")
-        futures_price, futures_asof = _latest_completed_futures_close(
-            futures_symbol,
-            now_utc=now,
-        )
-        futures_age_minutes = (now - futures_asof).total_seconds() / 60.0
-
-    elif target_symbol != "XAUUSD" and futures_symbol:
-        futures_price = _latest_close(futures_symbol, now_utc=now)
-
     if broker_spot_override is not None:
-        broker_spot = float(broker_spot_override)
+        reference_price = float(broker_spot_override)
+        reference_symbol = target_symbol
         calibration_method = "BROKER_SPOT_OVERRIDE"
-
     elif target_symbol == "NAS100":
         ndx_spot = _latest_close("^NDX", now_utc=now)
         if ndx_spot is None:
             raise RuntimeError("Failed to fetch ^NDX reference price")
-        broker_spot = ndx_spot
+        reference_price = ndx_spot
+        reference_symbol = target_symbol
         calibration_method = "INDEX_REFERENCE"
-
-    elif target_symbol == "XAUUSD":
-        if futures_price is None or futures_asof is None:
-            raise RuntimeError("No fresh completed GC futures bar is available for XAUUSD calibration.")
-        if fallback_gold_basis is None:
-            raise RuntimeError(
-                "XAUUSD calibration requires a broker spot override or an explicitly configured "
-                "PULSEFLOW_GC_XAU_BASIS."
-            )
-        if not np.isfinite(float(fallback_gold_basis)):
-            raise RuntimeError("Configured PULSEFLOW_GC_XAU_BASIS must be finite.")
-        if fallback_gold_basis_asof_utc is None:
-            raise RuntimeError(
-                "Manual XAUUSD basis requires PULSEFLOW_GC_XAU_BASIS_ASOF_UTC "
-                "with the timezone-aware UTC time when the GC-minus-spot basis was observed."
-            )
-
-        try:
-            manual_basis_asof = pd.Timestamp(fallback_gold_basis_asof_utc)
-        except Exception as exc:
-            raise RuntimeError("PULSEFLOW_GC_XAU_BASIS_ASOF_UTC is not a valid ISO-8601 timestamp.") from exc
-        if manual_basis_asof.tzinfo is None:
-            raise RuntimeError("PULSEFLOW_GC_XAU_BASIS_ASOF_UTC must include a UTC timezone, for example a trailing Z.")
-        manual_basis_asof = manual_basis_asof.tz_convert("UTC")
-
-        manual_basis_age_minutes = (now - manual_basis_asof).total_seconds() / 60.0
-        if manual_basis_age_minutes < -MAX_FUTURE_TIMESTAMP_SKEW_MINUTES:
-            raise RuntimeError("Manual GC-XAU basis timestamp is in the future; refusing calibration.")
-        if manual_basis_age_minutes > MAX_GC_XAU_BASIS_AGE_MINUTES:
-            raise RuntimeError(
-                f"Manual GC-XAU basis is {manual_basis_age_minutes:.1f} minutes old; maximum allowed is "
-                f"{MAX_GC_XAU_BASIS_AGE_MINUTES:.1f} minutes. Refresh the broker/futures paired observation."
-            )
-
-        futures_basis_time_skew = abs((manual_basis_asof - futures_asof).total_seconds()) / 60.0
-        if futures_basis_time_skew > MAX_GC_XAU_BASIS_FUTURES_SKEW_MINUTES:
-            raise RuntimeError(
-                f"Manual basis observation differs from the selected GC futures bar-end time by "
-                f"{futures_basis_time_skew:.1f} minutes; maximum allowed is "
-                f"{MAX_GC_XAU_BASIS_FUTURES_SKEW_MINUTES:.1f} minutes. Re-measure both prices together."
-            )
-
-        manual_basis = float(fallback_gold_basis)
-        broker_spot = futures_price - manual_basis
-        calibration_method = "MANUAL_GC_XAU_BASIS"
-
     else:
         raise ValueError(f"Unsupported target symbol: {target_symbol}")
 
-    if (
-        not np.isfinite(broker_spot)
-        or broker_spot <= 0
-        or not np.isfinite(proxy_spot)
-        or proxy_spot <= 0
-    ):
+    if not np.isfinite(reference_price) or reference_price <= 0 or not np.isfinite(proxy_spot) or proxy_spot <= 0:
         raise RuntimeError(f"Invalid calibration prices for {target_symbol}/{proxy_symbol}.")
-
-    ratio = broker_spot / proxy_spot
-    futures_basis = (
-        futures_price - broker_spot
-        if futures_price is not None
-        else None
-    )
 
     return ProxyCalibration(
         target_symbol=target_symbol,
         proxy_symbol=proxy_symbol,
-        broker_spot=round(broker_spot, 2),
-        proxy_spot=round(float(proxy_spot), 2),
-        ratio=ratio,
-        futures_price=round(futures_price, 2) if futures_price is not None else None,
-        futures_basis=round(futures_basis, 2) if futures_basis is not None else None,
+        reference_price=round(reference_price, 2),
+        proxy_spot=round(proxy_spot, 2),
+        ratio=reference_price / proxy_spot,
+        reference_symbol=reference_symbol,
         calibrated_at_utc=now.isoformat(),
-        futures_symbol=futures_symbol if futures_price is not None else None,
-        futures_asof_utc=futures_asof.isoformat() if futures_asof is not None else None,
-        futures_age_minutes=round(futures_age_minutes, 2) if futures_age_minutes is not None else None,
-        manual_basis=manual_basis,
-        manual_basis_asof_utc=manual_basis_asof.isoformat() if manual_basis_asof is not None else None,
-        manual_basis_age_minutes=(
-            round(manual_basis_age_minutes, 2) if manual_basis_age_minutes is not None else None
-        ),
         calibration_method=calibration_method,
     )
-
-
-if __name__ == "__main__":
-    from config.settings import (
-        MANUAL_GC_XAU_BASIS,
-        MANUAL_GC_XAU_BASIS_ASOF_UTC,
-    )
-
-    gold_cal = fetch_live_calibration(
-        "XAUUSD",
-        "GLD",
-        futures_symbol="GC=F",
-        fallback_gold_basis=MANUAL_GC_XAU_BASIS,
-        fallback_gold_basis_asof_utc=MANUAL_GC_XAU_BASIS_ASOF_UTC,
-    )
-    print(f"XAU/GLD Ratio: {gold_cal.ratio:.4f}")
-    print(f"GC price/as-of: {gold_cal.futures_price} / {gold_cal.futures_asof_utc}")
-    print(f"GC-XAU basis/as-of: {gold_cal.manual_basis} / {gold_cal.manual_basis_asof_utc}")
-    print(f"Broker spot reference: {gold_cal.broker_spot:.2f}")
-
-    nq_cal = fetch_live_calibration("NAS100", "QQQ", futures_symbol="NQ=F")
-    print(f"NDX/QQQ Ratio: {nq_cal.ratio:.4f} | NQ Basis: {nq_cal.futures_basis:.2f}")
