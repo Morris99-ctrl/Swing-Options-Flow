@@ -190,7 +190,7 @@ def _completed_intraday_bars(
         raise RuntimeError(f"No valid positive {GOLD_REFERENCE_INTERVAL} closes returned for {ticker}.")
 
     bars["bar_end_utc"] = bars["bar_start_utc"] + pd.Timedelta(
-        minutes=GOLD_REFERENCE_BAR_MINUTES
+        GOLD_REFERENCE_BAR_MINUTES, unit="min"
     )
     bars = bars[bars["bar_end_utc"] <= now]
     if bars.empty:
@@ -233,7 +233,7 @@ def _latest_aligned_gold_reference(
         left_on="futures_asof_utc",
         right_on="proxy_asof_utc",
         direction="nearest",
-        tolerance=pd.Timedelta(minutes=max_pair_skew_minutes),
+        tolerance=pd.Timedelta(max_pair_skew_minutes, unit="min"),
     ).dropna(subset=["proxy_close", "proxy_asof_utc"])
 
     if pairs.empty:
