@@ -51,6 +51,7 @@ def diagnose_provider_failure(
     # cookie/crumb fetch can itself fail due to DNS or connectivity.
     network_markers = (
         "dnserror",
+        "dns",
         "name resolution",
         "getaddrinfo",
         "failed to resolve",
