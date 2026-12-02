@@ -79,15 +79,16 @@ Runtime data under `data/raw/` and `data/processed/` is local-only and excluded 
 
 Legacy snapshots without `underlying_asof_utc` and `chain_fetched_at_utc` are intentionally blocked from current profiles. Refresh both option chains after migration; do not restore the old DuckDB file into the active runtime path and treat it as fresh.
 
-For scheduled XAUUSD calibration, set both `PULSEFLOW_GC_XAU_BASIS` and `PULSEFLOW_GC_XAU_BASIS_ASOF_UTC`. The first is the measured GC-minus-broker-XAUUSD basis; the second is the timezone-aware UTC timestamp when both prices were observed.
+Gold analytics are now futures-native. PulseFlow scales GLD option strikes into the explicitly configured COMEX GC contract's price space using matched completed 5-minute GC and GLD bars. No GC-minus-XAUUSD basis is configured or applied by the engine.
 
 ```powershell
-$env:PULSEFLOW_GC_XAU_BASIS = "YOUR_MEASURED_BASIS"
-$env:PULSEFLOW_GC_XAU_BASIS_ASOF_UTC = "YYYY-MM-DDTHH:MM:SSZ"
+$env:PULSEFLOW_GC_FUTURES_SYMBOL = "GCG27.CMX"
 python run_daily_pipeline.py
 ```
 
-Replace both placeholders with a paired live observation. Do not copy example values. The basis timestamp must be no more than 30 minutes old and within 5 minutes of the selected GC bar-end time. For an M1 candle stamped 18:07 EAT, record its candle-end time as 15:08:00Z. XAUUSD calibration uses only completed 5-minute GC bars, rejects bars more than 5 minutes past completion, and does not fall back to hourly or daily futures prices. A missing, stale or misaligned basis fails closed. Without a broker spot override or a valid timestamped manual basis, XAUUSD level calibration is blocked.
+The default contract for this Phase 1.5 cutover is February 2027. Update the symbol when the active GC contract rolls. Both GC and GLD 5-minute bars must be completed, their bar-end timestamps must be within 5 minutes, and both bars must be no more than 20 minutes old. The feed may be delayed; the dashboard shows the selected bar times and ages. In-progress, stale or unmatched pairs block Gold levels.
+
+The displayed Gold levels are **GLD-option-derived GC futures-equivalents**, not COMEX GC options positioning and not broker XAUUSD spot. Convert them manually using matching-time prices: `XAUUSD level = GC-equivalent level - (GC price - broker XAUUSD price)`. Do not compare a delayed GC candle with a live spot quote. Gold paper-journal entry shortcuts are disabled because that journal stores broker XAUUSD price units.
 
 Yahoo Finance does not supply reliable per-contract bid/ask update timestamps in this integration. The recorded chain fetch time is the local download time; `lastTradeDate` records the last transaction, not the quote update. The ingestion gate rejects less than 50% open-interest-weighted bid/ask coverage and warns below 80%.
 
