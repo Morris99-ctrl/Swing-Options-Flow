@@ -460,7 +460,7 @@ def render_3d_strike_ladder(
 
         ladder_rows.append(
             {
-                "broker_level": round(lvl, 2),
+                "reference_level": round(lvl, 2),
                 "proxy_strike": round(strike_val, 2),
                 "dist_pct": round(dist, 2),
                 "gex_m": round(gex_m, 2),
@@ -663,7 +663,7 @@ def render_3d_strike_ladder(
               const signStr = r.dist_pct >= 0 ? `+${{r.dist_pct}}%` : `${{r.dist_pct}}%`;
               const tagText = r.tags.length ? ` · [${{r.tags.join(', ')}}]` : '';
               document.getElementById('inspector').innerHTML =
-                `<span><b>${{DATA.symbol}} ${{r.broker_level.toLocaleString()}}</b> (${{DATA.proxy}} ${{r.proxy_strike}} | ${{signStr}} vs spot)${{tagText}}</span>` +
+                `<span><b>${{DATA.symbol}} ${{r.reference_level.toLocaleString()}}</b> (${{DATA.proxy}} ${{r.proxy_strike}} | ${{signStr}} vs spot)${{tagText}}</span>` +
                 `<span>${{DATA.gex_label}}: <b>$${{r.gex_m}}M</b> · OI: <b>${{(r.call_oi + r.put_oi).toLocaleString()}}</b> · ΔCall: <b>${{fmtSigned(r.delta_call_oi)}}</b> / ΔPut: <b>${{fmtSigned(r.delta_put_oi)}}</b></span>`;
             }}
 
@@ -690,7 +690,7 @@ def render_3d_strike_ladder(
                 const rowJson = JSON.stringify(r).replace(/"/g, '&quot;');
                 return `
                   <div class="step-row" onmouseenter="inspectRow(${{rowJson}})" onclick="inspectRow(${{rowJson}})">
-                    <div><b>${{r.broker_level.toLocaleString()}}</b><div style="color:#94a3b8;font-size:10px;">${{DATA.proxy}} ${{r.proxy_strike}} · ΔOI ${{fmtSigned(r.net_delta_oi)}}</div></div>
+                    <div><b>${{r.reference_level.toLocaleString()}}</b><div style="color:#94a3b8;font-size:10px;">${{DATA.proxy}} ${{r.proxy_strike}} · ΔOI ${{fmtSigned(r.net_delta_oi)}}</div></div>
                     <div style="color:#cbd5e1;font-weight:600;">${{distFmt}}</div>
                     <div>
                       <div style="display:flex;justify-content:space-between;font-size:10.5px;margin-bottom:3px;">
