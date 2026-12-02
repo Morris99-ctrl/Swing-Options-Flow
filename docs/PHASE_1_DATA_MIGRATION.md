@@ -48,19 +48,24 @@ python run_daily_pipeline.py
 
 Do not use old profiles as a workaround when the fresh-data checks fail.
 
-## 4. Configure XAUUSD calibration
+## 4. Futures-native Gold levels
 
-GC futures are not XAUUSD spot. For the EOD pipeline, set both the measured GC-minus-broker-XAUUSD basis and its observation timestamp:
+Gold levels are now futures-native. Set an explicit active COMEX GC contract (default for this Phase 1.5 cutover: February 2027):
 
 ```powershell
-$env:PULSEFLOW_GC_XAU_BASIS = "YOUR_MEASURED_BASIS"
-$env:PULSEFLOW_GC_XAU_BASIS_ASOF_UTC = "YYYY-MM-DDTHH:MM:SSZ"
+$env:PULSEFLOW_GC_FUTURES_SYMBOL = "GCG27.CMX"
 python run_daily_pipeline.py
 ```
 
-Replace both placeholders with a paired observation from your broker and the same GC futures reference. The timestamp must be timezone-aware UTC. Use the candle-end time, not the candle-start label; for an M1 candle stamped 18:07 EAT, the end time is 15:08:00Z. Do not copy example values or set a zero basis without measurement.
+Update the contract symbol when the active/liquid GC month rolls. PulseFlow fetches completed 5-minute bars for that GC contract and GLD, matches their bar-end timestamps within 5 minutes, and rejects the pair if either bar is more than 20 minutes old. Yahoo labels intraday bars by their start time; PulseFlow derives the bar-end time by adding the 5-minute interval and excludes in-progress candles. There is no hourly/daily fallback for Gold mapping. A 20-minute cap accommodates a delayed market-data feed but does not make the feed real-time.
 
-XAUUSD calibration now uses only the latest completed 5-minute GC futures bar. Yahoo timestamps label the bar start, so PulseFlow adds five minutes to determine when the candle completed, excludes any in-progress candle, and rejects a completed bar more than 5 minutes old. There is no hourly/daily fallback for XAUUSD calibration. The manual basis must be no more than 30 minutes old and its observation time must be within 5 minutes of the selected GC bar-end timestamp. A stale or misaligned basis fails closed. In the dashboard, use the broker spot override for direct alignment, or supply both the manual basis and its UTC observation time.
+Gold levels are **GLD-option-derived GC futures-equivalents**. They are not COMEX GC options positioning and not XAUUSD spot. Users convert manually with paired timestamps:
+
+```text
+XAUUSD level = GC-equivalent level - (GC futures price - broker XAUUSD price)
+```
+
+Do not subtract a live broker spot quote from a delayed futures candle. Gold paper-journal entry shortcuts are disabled because the current journal expects broker XAUUSD price units. NAS100 remains on its existing NDX/QQQ mapping.
 
 ## 5. Understand the timestamp fields
 
