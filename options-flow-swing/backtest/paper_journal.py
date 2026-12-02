@@ -67,28 +67,42 @@ def calculate_risk_position_size(
 
 
 def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNAL_LOG_PATH) -> None:
-    """
-    Atomically upsert one daily signal snapshot, keyed by instrument and snapshot date.
+    """Backward-compatible single-summary wrapper around the atomic batch writer."""
+    log_daily_signal_snapshots([summary], log_path)
 
-    Re-running a pipeline for the same instrument/date replaces its prior record
-    instead of appending a duplicate. Other instruments and dates are preserved.
-    Existing malformed or unkeyed JSONL records cause a fail-closed error so a
-    rewrite never silently discards history.
-    """
-    record = asdict(summary)
-    target_symbol = record.get("target_symbol")
-    snapshot_date = record.get("snapshot_date")
-    if not isinstance(target_symbol, str) or not target_symbol.strip():
-        raise ValueError("Daily signal snapshot requires a non-empty target_symbol.")
-    if not isinstance(snapshot_date, str) or not snapshot_date.strip():
-        raise ValueError("Daily signal snapshot requires a non-empty snapshot_date.")
 
-    record["logged_at_utc"] = datetime.now(timezone.utc).isoformat()
-    record_key = (target_symbol, snapshot_date)
+def log_daily_signal_snapshots(
+    summaries: list[SwingLevelSummary],
+    log_path: Path = SIGNAL_LOG_PATH,
+) -> None:
+    """
+    Atomically upsert a batch of daily signal snapshots in one file replacement.
+
+    Records are keyed by (target_symbol, snapshot_date). Repeated keys in the
+    input batch use the last supplied summary. Existing malformed or unkeyed
+    history fails closed without changing the original file.
+    """
+    replacements: dict[tuple[str, str], dict] = {}
+    logged_at_utc = datetime.now(timezone.utc).isoformat()
+
+    for summary in summaries:
+        record = asdict(summary)
+        target_symbol = record.get("target_symbol")
+        snapshot_date = record.get("snapshot_date")
+        if not isinstance(target_symbol, str) or not target_symbol.strip():
+            raise ValueError("Daily signal snapshot requires a non-empty target_symbol.")
+        if not isinstance(snapshot_date, str) or not snapshot_date.strip():
+            raise ValueError("Daily signal snapshot requires a non-empty snapshot_date.")
+
+        record["logged_at_utc"] = logged_at_utc
+        replacements[(target_symbol, snapshot_date)] = record
+
+    if not replacements:
+        return
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     retained_records: list[dict] = []
-    replacement_inserted = False
+    inserted_keys: set[tuple[str, str]] = set()
 
     if log_path.exists():
         with log_path.open("r", encoding="utf-8") as source:
@@ -122,17 +136,19 @@ def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNA
                         "target_symbol/snapshot_date key; the original file was left unchanged."
                     )
 
-                if (existing_symbol, existing_date) == record_key:
-                    if not replacement_inserted:
-                        retained_records.append(record)
-                        replacement_inserted = True
-                    # Collapse any historical duplicates for this key.
+                key = (existing_symbol, existing_date)
+                if key in replacements:
+                    if key not in inserted_keys:
+                        retained_records.append(replacements[key])
+                        inserted_keys.add(key)
+                    # Collapse old duplicates only for keys replaced by this batch.
                     continue
 
                 retained_records.append(existing)
 
-    if not replacement_inserted:
-        retained_records.append(record)
+    for key, record in replacements.items():
+        if key not in inserted_keys:
+            retained_records.append(record)
 
     temporary_path: Path | None = None
     try:
@@ -151,7 +167,7 @@ def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNA
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
 
-        # Same-directory replacement keeps the final swap atomic on the target filesystem.
+        # One same-directory replace commits the entire instrument batch atomically.
         os.replace(temporary_path, log_path)
         temporary_path = None
     finally:
@@ -161,7 +177,6 @@ def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNA
             except OSError:
                 # Preserve the original write/replace exception if cleanup also fails.
                 pass
-
 
 def open_paper_trade(
     summary: SwingLevelSummary,
