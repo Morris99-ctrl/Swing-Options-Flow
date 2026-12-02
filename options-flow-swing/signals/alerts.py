@@ -167,7 +167,7 @@ def format_daily_swing_brief(summary: SwingLevelSummary, alerts: list[SwingAlert
         f"📊 *{title}* ({summary.snapshot_date})",
         reference_line,
         *([source_line, mapping_warning] if is_gc_native else []),
-        f"• Regime: *{summary.regime}* (Net GEX: `${summary.total_net_gex_m:,.2f}M`)",
+        f"• Regime: *{summary.regime}* ({'GLD proxy Net GEX' if is_gc_native else 'Net GEX'}: `${summary.total_net_gex_m:,.2f}M`)",
         f"• Gamma Flip: `{flip_str}`",
         f"• Call Wall: `{summary.call_wall_broker:,.2f}` ({summary.proxy_symbol} `{summary.call_wall_proxy}`)",
         f"• Put Wall: `{summary.put_wall_broker:,.2f}` ({summary.proxy_symbol} `{summary.put_wall_proxy}`)",
