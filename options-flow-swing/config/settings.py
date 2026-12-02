@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 class InstrumentConfig(BaseModel):
     target_symbol: str          # Broker symbol (e.g., XAUUSD, NAS100)
     primary_proxy: str          # Optionable ETF/Index proxy (e.g., GLD, QQQ)
-    futures_proxy: str | None   # Futures reference for basis calc (e.g., GC=F, NQ=F)
+    futures_proxy: str | None   # Explicit reference futures symbol used for strike mapping
     contract_multiplier: int = 100
     min_dte: int = 3            # Ignore 0-2 DTE noise for multi-day swing levels
     max_dte: int = 60           # Focus on monthly & major swing expirations
