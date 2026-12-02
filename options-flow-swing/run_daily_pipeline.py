@@ -163,6 +163,8 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
         )
         log.info("\n%s", brief)
 
+    log.info(_format_alert_batch_status(prepared))
+
     # External delivery starts only after every instrument is prepared and both histories are committed.
     if dispatch_webhooks:
         for symbol, (_, _, brief) in prepared.items():
