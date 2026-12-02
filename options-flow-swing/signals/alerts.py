@@ -152,7 +152,7 @@ def format_daily_swing_brief(summary: SwingLevelSummary, alerts: list[SwingAlert
         ) if summary.reference_asof_utc and summary.proxy_asof_utc else "• Source bars: timestamp metadata unavailable"
         mapping_warning = (
             "• Mapping note: levels are derived from GLD options and scaled into GC futures-equivalent "
-            "price space. They are NOT COMEX GC options positioning or XAUUSD spot levels. "
+            "price space. They are NOT COMEX GC options GEX and not XAUUSD spot levels. "
             "Manually subtract your contemporaneous GC−XAUUSD difference to compare with your broker."
         )
     else:
