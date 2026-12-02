@@ -335,6 +335,115 @@ def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypat
         con.close()
 
 
+def test_save_contracts_migrates_legacy_parquet_view_and_preserves_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import ingest.chain_fetcher as chain_mod
+
+    raw_root = tmp_path / "raw"
+    monkeypatch.setattr(chain_mod, "RAW_CHAINS_DIR", raw_root)
+
+    historical_dir = raw_root / "snapshot_date=2026-11-29" / "symbol=XAUUSD"
+    historical_dir.mkdir(parents=True)
+    historical_file = historical_dir / "chain.parquet"
+    historical = pd.DataFrame(
+        [
+            {
+                "symbol": "XAUUSD",
+                "proxy_symbol": "GLD",
+                "snapshot_date": "2026-11-29",
+                "expiration": "2026-12-18",
+                "dte": 19,
+                "option_type": "CALL",
+                "strike": 330.0,
+                "spot_price": 332.75,
+                "open_interest": 900,
+                "volume": 100,
+                "implied_volatility": 0.22,
+            }
+        ]
+    )
+    historical.to_parquet(historical_file, index=False)
+
+    db_file = tmp_path / "legacy_view.duckdb"
+    parquet_glob = (raw_root / "**" / "*.parquet").as_posix().replace("'", "''")
+    con = duckdb.connect(str(db_file))
+    try:
+        con.execute(
+            "CREATE VIEW raw_option_chains AS "
+            f"SELECT * FROM read_parquet('{parquet_glob}', union_by_name=true)"
+        )
+        assert con.execute("SELECT COUNT(*) FROM raw_option_chains").fetchone()[0] == 1
+        object_type = con.execute(
+            """
+            SELECT table_type
+            FROM information_schema.tables
+            WHERE table_schema = 'main' AND table_name = 'raw_option_chains'
+            """
+        ).fetchone()[0]
+        assert object_type == "VIEW"
+    finally:
+        con.close()
+
+    now = pd.Timestamp.now(tz="UTC")
+    incoming = pd.DataFrame(
+        [
+            {
+                "symbol": "XAUUSD",
+                "proxy_symbol": "GLD",
+                "snapshot_date": "2026-11-30",
+                "expiration": "2026-12-18",
+                "dte": 18,
+                "option_type": "CALL",
+                "strike": 335.0,
+                "spot_price": 332.75,
+                "open_interest": 1200,
+                "volume": 400,
+                "implied_volatility": 0.24,
+                "bid": 2.0,
+                "ask": 2.2,
+                "underlying_asof_utc": now - pd.Timedelta(hours=1),
+                "chain_fetched_at_utc": now,
+            }
+        ]
+    )
+
+    chain_mod.save_contracts_to_storage(
+        incoming,
+        target_symbol="XAUUSD",
+        db_path=db_file,
+    )
+
+    con = duckdb.connect(str(db_file), read_only=True)
+    try:
+        object_type = con.execute(
+            """
+            SELECT table_type
+            FROM information_schema.tables
+            WHERE table_schema = 'main' AND table_name = 'raw_option_chains'
+            """
+        ).fetchone()[0]
+        assert object_type == "BASE TABLE"
+
+        rows = con.execute(
+            """
+            SELECT snapshot_date, strike, open_interest
+            FROM raw_option_chains
+            ORDER BY snapshot_date
+            """
+        ).fetchall()
+        assert rows == [
+            ("2026-11-29", 330.0, 900.0),
+            ("2026-11-30", 335.0, 1200.0),
+        ]
+    finally:
+        con.close()
+
+    assert historical_file.exists()
+    assert (raw_root / "snapshot_date=2026-11-30" / "symbol=XAUUSD" / "chain.parquet").exists()
+
+
 def test_paper_trade_rejects_invalid_directional_levels():
     from backtest.paper_journal import open_paper_trade
     from signals.swing_levels import SwingLevelSummary
