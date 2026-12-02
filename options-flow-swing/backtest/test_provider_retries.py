@@ -200,3 +200,115 @@ def test_daily_history_stops_after_three_empty_responses(monkeypatch: pytest.Mon
     assert actual.empty
     assert calls == ["GLD", "GLD", "GLD"]
     assert delays == [1.0, 2.0]
+
+
+
+def _sample_proxy_daily_history(asof: str = "2026-12-02T19:55:00Z") -> pd.DataFrame:
+    return pd.DataFrame(
+        {"Close": [335.25]},
+        index=pd.DatetimeIndex([asof]),
+    )
+
+
+def test_proxy_spot_retry_recovers_transient_provider_error(monkeypatch: pytest.MonkeyPatch):
+    import ingest.chain_fetcher as chain_mod
+    from datetime import datetime, timezone
+
+    calls: list[tuple[str, dict]] = []
+    instances = []
+    delays: list[float] = []
+    expected = _sample_proxy_daily_history()
+
+    class FakeTicker:
+        fast_info = {}
+
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+            instances.append(self)
+
+        def history(self, **kwargs):
+            calls.append((self.symbol, kwargs))
+            if len(calls) == 1:
+                raise ConnectionError("temporary Yahoo DNS failure")
+            return expected
+
+    monkeypatch.setattr(chain_mod.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(chain_mod.time, "sleep", delays.append)
+
+    now = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)
+    price, source_time, ticker = chain_mod._get_proxy_spot_with_retry(
+        "GLD",
+        now_utc=now,
+    )
+
+    assert price == pytest.approx(335.25)
+    assert source_time == pd.Timestamp("2026-12-02T19:55:00Z")
+    assert ticker is instances[-1]
+    assert len(instances) == 2
+    assert [symbol for symbol, _ in calls] == ["GLD", "GLD"]
+    assert all(kwargs["period"] == "5d" for _, kwargs in calls)
+    assert all(kwargs["interval"] == "1d" for _, kwargs in calls)
+    assert all(kwargs["raise_errors"] is True for _, kwargs in calls)
+    assert delays == [1.0]
+
+
+def test_proxy_spot_retry_recovers_empty_history_response(monkeypatch: pytest.MonkeyPatch):
+    import ingest.chain_fetcher as chain_mod
+    from datetime import datetime, timezone
+
+    calls: list[str] = []
+    delays: list[float] = []
+    expected = _sample_proxy_daily_history()
+
+    class FakeTicker:
+        fast_info = {}
+
+        def __init__(self, symbol: str):
+            calls.append(symbol)
+
+        def history(self, **kwargs):
+            if len(calls) == 1:
+                return pd.DataFrame()
+            return expected
+
+    monkeypatch.setattr(chain_mod.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(chain_mod.time, "sleep", delays.append)
+
+    price, source_time, _ = chain_mod._get_proxy_spot_with_retry(
+        "GLD",
+        now_utc=datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc),
+    )
+
+    assert price == pytest.approx(335.25)
+    assert source_time == pd.Timestamp("2026-12-02T19:55:00Z")
+    assert calls == ["GLD", "GLD"]
+    assert delays == [1.0]
+
+
+def test_proxy_spot_retry_stops_after_three_provider_failures(monkeypatch: pytest.MonkeyPatch):
+    import ingest.chain_fetcher as chain_mod
+    from datetime import datetime, timezone
+
+    calls: list[str] = []
+    delays: list[float] = []
+
+    class FailingTicker:
+        fast_info = {}
+
+        def __init__(self, symbol: str):
+            calls.append(symbol)
+
+        def history(self, **kwargs):
+            raise ConnectionError("Yahoo DNS unavailable")
+
+    monkeypatch.setattr(chain_mod.yf, "Ticker", FailingTicker)
+    monkeypatch.setattr(chain_mod.time, "sleep", delays.append)
+
+    with pytest.raises(RuntimeError, match="after 3 attempts"):
+        chain_mod._get_proxy_spot_with_retry(
+            "GLD",
+            now_utc=datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc),
+        )
+
+    assert calls == ["GLD", "GLD", "GLD"]
+    assert delays == [1.0, 2.0]
