@@ -115,12 +115,12 @@ def compute_swing_levels(
         regime=regime,
         put_call_oi_ratio=pcr_oi,
         call_wall_proxy=call_wall_proxy,
-        call_wall_broker=float(cal.proxy_strike_to_broker(call_wall_proxy)),
+        call_wall_broker=float(cal.proxy_strike_to_reference(call_wall_proxy)),
         put_wall_proxy=put_wall_proxy,
-        put_wall_broker=float(cal.proxy_strike_to_broker(put_wall_proxy)),
+        put_wall_broker=float(cal.proxy_strike_to_reference(put_wall_proxy)),
         gamma_flip_proxy=round(gamma_flip_proxy, 2) if gamma_flip_proxy is not None else None,
         gamma_flip_broker=(
-            float(cal.proxy_strike_to_broker(gamma_flip_proxy)) if gamma_flip_proxy is not None else None
+            float(cal.proxy_strike_to_reference(gamma_flip_proxy)) if gamma_flip_proxy is not None else None
         ),
         top_gex_magnet_proxy=magnet_proxy,
         top_gex_magnet_broker=float(cal.proxy_strike_to_reference(magnet_proxy)),
