@@ -4,7 +4,9 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import tempfile
 import math
 import time
 import pandas as pd
@@ -65,12 +67,100 @@ def calculate_risk_position_size(
 
 
 def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNAL_LOG_PATH) -> None:
-    """Appends daily swing levels and regime state to JSONL for historical tracking."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    """
+    Atomically upsert one daily signal snapshot, keyed by instrument and snapshot date.
+
+    Re-running a pipeline for the same instrument/date replaces its prior record
+    instead of appending a duplicate. Other instruments and dates are preserved.
+    Existing malformed or unkeyed JSONL records cause a fail-closed error so a
+    rewrite never silently discards history.
+    """
     record = asdict(summary)
+    target_symbol = record.get("target_symbol")
+    snapshot_date = record.get("snapshot_date")
+    if not isinstance(target_symbol, str) or not target_symbol.strip():
+        raise ValueError("Daily signal snapshot requires a non-empty target_symbol.")
+    if not isinstance(snapshot_date, str) or not snapshot_date.strip():
+        raise ValueError("Daily signal snapshot requires a non-empty snapshot_date.")
+
     record["logged_at_utc"] = datetime.now(timezone.utc).isoformat()
-    with log_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    record_key = (target_symbol, snapshot_date)
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    retained_records: list[dict] = []
+    replacement_inserted = False
+
+    if log_path.exists():
+        with log_path.open("r", encoding="utf-8") as source:
+            for line_number, line in enumerate(source, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    existing = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Cannot update daily signal history: malformed JSON on line {line_number}; "
+                        "the original file was left unchanged."
+                    ) from exc
+
+                if not isinstance(existing, dict):
+                    raise ValueError(
+                        f"Cannot update daily signal history: line {line_number} is not a JSON object; "
+                        "the original file was left unchanged."
+                    )
+
+                existing_symbol = existing.get("target_symbol")
+                existing_date = existing.get("snapshot_date")
+                if (
+                    not isinstance(existing_symbol, str)
+                    or not existing_symbol.strip()
+                    or not isinstance(existing_date, str)
+                    or not existing_date.strip()
+                ):
+                    raise ValueError(
+                        f"Cannot update daily signal history: line {line_number} lacks a valid "
+                        "target_symbol/snapshot_date key; the original file was left unchanged."
+                    )
+
+                if (existing_symbol, existing_date) == record_key:
+                    if not replacement_inserted:
+                        retained_records.append(record)
+                        replacement_inserted = True
+                    # Collapse any historical duplicates for this key.
+                    continue
+
+                retained_records.append(existing)
+
+    if not replacement_inserted:
+        retained_records.append(record)
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{log_path.name}.",
+            suffix=".tmp",
+            dir=log_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            for item in retained_records:
+                temporary_file.write(json.dumps(item, ensure_ascii=False) + "\n")
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+
+        # Same-directory replacement keeps the final swap atomic on the target filesystem.
+        os.replace(temporary_path, log_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                # Preserve the original write/replace exception if cleanup also fails.
+                pass
 
 
 def open_paper_trade(
