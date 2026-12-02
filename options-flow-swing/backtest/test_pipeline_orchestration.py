@@ -135,3 +135,53 @@ def test_pipeline_history_persistence_failure_blocks_webhook_dispatch(
     assert pipeline.run_eod_pipeline(dispatch_webhooks=True) is False
     assert len(persisted_batches) == 1
     assert webhook_calls == []
+
+
+
+@pytest.mark.parametrize("symbol", ["NAS100", "XAUUSD"])
+def test_no_alert_brief_names_the_instrument(symbol: str):
+    brief = format_daily_swing_brief(_summary(symbol), [])
+
+    assert f"No immediate threshold breaches for {symbol} in this snapshot" in brief
+
+
+def test_pipeline_reconciles_mixed_alert_status_by_instrument(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    _install_core_stubs(monkeypatch)
+
+    def mixed_alerts(summary: SwingLevelSummary):
+        if summary.target_symbol == "XAUUSD":
+            return []
+        return [
+            SwingAlert(
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                target_symbol=summary.target_symbol,
+                severity="ACTIONABLE",
+                trigger_type="TEST_ACTIONABLE",
+                message="simulated actionable NAS100 alert",
+            )
+        ]
+
+    monkeypatch.setattr(pipeline, "evaluate_swing_alerts", mixed_alerts)
+    monkeypatch.setattr(pipeline, "run_swing_regime_backtest", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "evaluate_historical_wall_reactions", lambda *args, **kwargs: None)
+
+    assert pipeline.run_eod_pipeline() is True
+    assert (
+        "Alert batch status: triggered=[NAS100:1[ACTIONABLE=1]]; "
+        "no_threshold_breaches=[XAUUSD]"
+    ) in caplog.text
+
+
+def test_alert_batch_status_reports_all_clear_only_when_no_symbol_triggers():
+    prepared = {
+        "NAS100": (_summary("NAS100"), [], "NAS100 brief"),
+        "XAUUSD": (_summary("XAUUSD"), [], "Gold brief"),
+    }
+
+    assert pipeline._format_alert_batch_status(prepared) == (
+        "Alert batch status: triggered=[none]; "
+        "no_threshold_breaches=[NAS100,XAUUSD]"
+    )
