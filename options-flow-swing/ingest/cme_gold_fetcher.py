@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from config.settings import MAX_FUTURE_TIMESTAMP_SKEW_MINUTES, MAX_UNDERLYING_AGE_HOURS
+from config.settings import GOLD_FUTURES_SYMBOL, MAX_FUTURE_TIMESTAMP_SKEW_MINUTES, MAX_UNDERLYING_AGE_HOURS
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ def get_live_gold_basis(
     only from an explicit broker spot or an explicitly supplied manual GC-minus-XAU
     basis. GLD is never multiplied by a hard-coded factor to fabricate spot gold.
     """
-    gc_px, gc_asof = _latest_close("GC=F")
+    gc_px, gc_asof = _latest_close(GOLD_FUTURES_SYMBOL)
     gld_px, gld_asof = _latest_close("GLD")
 
     if broker_xau_spot is not None:
