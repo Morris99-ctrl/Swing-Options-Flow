@@ -663,7 +663,7 @@ def render_3d_strike_ladder(
               const signStr = r.dist_pct >= 0 ? `+${{r.dist_pct}}%` : `${{r.dist_pct}}%`;
               const tagText = r.tags.length ? ` · [${{r.tags.join(', ')}}]` : '';
               document.getElementById('inspector').innerHTML =
-                `<span><b>${{DATA.symbol}} ${{r.reference_level.toLocaleString()}}</b> (${{DATA.proxy}} ${{r.proxy_strike}} | ${{signStr}} vs spot)${{tagText}}</span>` +
+                `<span><b>${{DATA.symbol}} ${{r.reference_level.toLocaleString()}}</b> (${{DATA.proxy}} ${{r.proxy_strike}} | ${{signStr}} vs reference)${{tagText}}</span>` +
                 `<span>${{DATA.gex_label}}: <b>$${{r.gex_m}}M</b> · OI: <b>${{(r.call_oi + r.put_oi).toLocaleString()}}</b> · ΔCall: <b>${{fmtSigned(r.delta_call_oi)}}</b> / ΔPut: <b>${{fmtSigned(r.delta_put_oi)}}</b></span>`;
             }}
 
