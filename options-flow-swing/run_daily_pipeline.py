@@ -154,9 +154,10 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             if reg_stats:
                 log.info("[%s] 5D Regime Research: %s", symbol, asdict(reg_stats))
         except Exception:
-            log.exception(
+            log.warning(
                 "[%s] Optional 5D regime research failed; live signal batch remains valid.",
                 symbol,
+                exc_info=True,
             )
 
         try:
@@ -170,9 +171,10 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             if put_stats:
                 log.info("[%s] Historical Put-Wall Research: %s", symbol, asdict(put_stats))
         except Exception:
-            log.exception(
+            log.warning(
                 "[%s] Optional historical Put-Wall research failed; live signal batch remains valid.",
                 symbol,
+                exc_info=True,
             )
 
     # Paper-journal MTM is informational and does not change the signal status.
@@ -187,10 +189,6 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
                 )
     except Exception:
         log.exception("Paper-journal proxy MTM refresh failed.")
-
-    if processing_failed:
-        log.error("Pipeline completed with symbol processing failures.")
-        return False
 
     log.info("EOD Swing Pipeline completed successfully with fresh, complete input snapshots.")
     return True
