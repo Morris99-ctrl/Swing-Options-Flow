@@ -19,6 +19,7 @@ from config.settings import (
     SWING_INSTRUMENTS,
 )
 from enrich.data_quality import DataQualityError, validate_ingestion_snapshot
+from provider_diagnostics import diagnose_provider_failure
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_CHAINS_DIR = BASE_DIR / "data" / "raw" / "options_chains"
@@ -71,13 +72,14 @@ def _get_proxy_spot(
     Fetch a real proxy price and its own source timestamp.
 
     A price is never paired with a timestamp from a different provider response.
-    There is deliberately no synthetic GLD/QQQ price fallback.
+    There is deliberately no synthetic GLD/QQQ price fallback. Failure details
+    are reduced to safe diagnostic categories before they leave this function.
     """
     current = pd.Timestamp(now_utc or datetime.now(timezone.utc))
     current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
 
     candidates: list[tuple[float, pd.Timestamp, str]] = []
-    provider_errors: list[str] = []
+    failure_categories: list[str] = []
 
     try:
         fast = getattr(ticker, "fast_info", None)
@@ -90,9 +92,17 @@ def _get_proxy_spot(
                 if np.isfinite(candidate_price) and candidate_price > 0 and candidate_time is not None:
                     candidates.append((candidate_price, candidate_time, "fast_info"))
                 elif candidate_time is None:
-                    provider_errors.append("fast_info returned a price without its own source timestamp")
+                    failure_categories.append(
+                        diagnose_provider_failure(
+                            reason="price returned without its own source timestamp"
+                        ).category
+                    )
+                else:
+                    failure_categories.append(
+                        diagnose_provider_failure(reason="invalid price").category
+                    )
     except Exception as exc:
-        provider_errors.append(f"fast_info: {type(exc).__name__}: {exc}")
+        failure_categories.append(diagnose_provider_failure(exc).category)
 
     try:
         # Surface provider errors to the bounded retry wrapper instead of
@@ -110,13 +120,19 @@ def _get_proxy_spot(
             )
 
         if history is None or history.empty:
-            provider_errors.append("history returned an empty 5d/1d response")
+            failure_categories.append(
+                diagnose_provider_failure(reason="history returned an empty response").category
+            )
         elif "Close" not in history.columns:
-            provider_errors.append("history response did not contain Close")
+            failure_categories.append(
+                diagnose_provider_failure(reason="history response missing Close column").category
+            )
         else:
             closes = pd.to_numeric(history["Close"], errors="coerce").dropna()
             if closes.empty:
-                provider_errors.append("history response contained no valid Close values")
+                failure_categories.append(
+                    diagnose_provider_failure(reason="history contained no valid Close values").category
+                )
             else:
                 candidate_price = float(closes.iloc[-1])
                 candidate_time = _to_utc_timestamp(closes.index[-1])
@@ -127,29 +143,35 @@ def _get_proxy_spot(
                 ):
                     candidates.append((candidate_price, candidate_time, "history"))
                 else:
-                    provider_errors.append("history returned an invalid price or source timestamp")
+                    failure_categories.append(
+                        diagnose_provider_failure(reason="history returned invalid price or timestamp").category
+                    )
     except Exception as exc:
-        provider_errors.append(f"history: {type(exc).__name__}: {exc}")
+        failure_categories.append(diagnose_provider_failure(exc).category)
 
-    stale_reasons: list[str] = []
-    for candidate_price, candidate_time, source in candidates:
+    stale_data_found = False
+    for candidate_price, candidate_time, _source in candidates:
         age_hours = (current - candidate_time).total_seconds() / 3600.0
         if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
-            stale_reasons.append(f"{source} timestamp is unexpectedly in the future")
+            stale_data_found = True
             continue
         if age_hours > max_age_hours:
-            stale_reasons.append(f"{source} price is stale ({age_hours:.1f} hours old)")
+            stale_data_found = True
             continue
         return float(candidate_price), candidate_time
 
-    details = "; ".join(provider_errors) if provider_errors else "no usable timestamped quote returned"
-    if stale_reasons:
-        details = "; ".join([*stale_reasons, details])
+    if stale_data_found:
+        failure_categories.append(
+            diagnose_provider_failure(reason="price timestamp failed freshness checks").category
+        )
+    if not failure_categories:
+        failure_categories.append("provider_error")
 
+    details = ", ".join(dict.fromkeys(failure_categories))
     raise RuntimeError(
-        f"No valid timestamped market price available for {proxy_symbol}: {details}. "
-        "Refusing synthetic fallback."
-    )
+        f"No valid timestamped market price available for {proxy_symbol}: "
+        f"diagnostics=[{details}]. Refusing synthetic fallback."
+    ) from None
 
 
 def _get_proxy_spot_with_retry(
@@ -162,10 +184,11 @@ def _get_proxy_spot_with_retry(
     Fetch a timestamped proxy spot using fresh Yahoo ticker sessions per attempt.
 
     Retries only the same proxy symbol, with bounded backoff. Each attempt gets
-    a fresh Ticker object so a failed Yahoo cookie/session state is not reused.
-    No price is accepted without its own valid and fresh source timestamp.
+    a fresh Ticker object so a failed provider session is not reused. Diagnostic
+    logs contain categories and exception types, never raw provider messages.
     """
     last_error: Exception | None = None
+    failure_history: list[str] = []
 
     for attempt in range(1, _PROXY_SPOT_MAX_ATTEMPTS + 1):
         try:
@@ -178,34 +201,52 @@ def _get_proxy_spot_with_retry(
             )
             if attempt > 1:
                 logger.info(
-                    "Recovered %s underlying spot on attempt %d/%d.",
+                    "Recovered %s underlying spot on attempt %d/%d; "
+                    "previous_failure_categories=%s.",
                     proxy_symbol,
                     attempt,
                     _PROXY_SPOT_MAX_ATTEMPTS,
+                    ",".join(failure_history),
                 )
             return spot, source_time, ticker
         except Exception as exc:
             last_error = exc
-            if attempt >= _PROXY_SPOT_MAX_ATTEMPTS:
-                break
-
+            diagnostic = diagnose_provider_failure(exc)
+            failure_history.append(diagnostic.category)
             delay_seconds = _PROXY_SPOT_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
-            logger.warning(
-                "Underlying spot fetch for %s failed on attempt %d/%d "
-                "(%s: %s); retrying with a fresh provider session in %.1fs.",
-                proxy_symbol,
-                attempt,
-                _PROXY_SPOT_MAX_ATTEMPTS,
-                type(exc).__name__,
-                exc,
-                delay_seconds,
-            )
-            time.sleep(delay_seconds)
+            if attempt < _PROXY_SPOT_MAX_ATTEMPTS:
+                logger.warning(
+                    "Underlying spot fetch for %s failed on attempt %d/%d "
+                    "[failure_category=%s, summary=%s, exception_type=%s]; "
+                    "retrying with a fresh provider session in %.1fs.",
+                    proxy_symbol,
+                    attempt,
+                    _PROXY_SPOT_MAX_ATTEMPTS,
+                    diagnostic.category,
+                    diagnostic.summary,
+                    type(exc).__name__,
+                    delay_seconds,
+                )
+                time.sleep(delay_seconds)
+            else:
+                logger.error(
+                    "Underlying spot fetch for %s exhausted %d attempts "
+                    "[failure_category=%s, summary=%s, exception_type=%s].",
+                    proxy_symbol,
+                    _PROXY_SPOT_MAX_ATTEMPTS,
+                    diagnostic.category,
+                    diagnostic.summary,
+                    type(exc).__name__,
+                )
 
+    final_diagnostic = diagnose_provider_failure(last_error)
+    error_type = type(last_error).__name__ if last_error is not None else "UnknownError"
     raise RuntimeError(
         f"Failed to obtain a fresh timestamped spot for {proxy_symbol} after "
-        f"{_PROXY_SPOT_MAX_ATTEMPTS} attempts. Last error: {last_error}"
-    ) from last_error
+        f"{_PROXY_SPOT_MAX_ATTEMPTS} attempts. Last failure category: "
+        f"{final_diagnostic.category} ({final_diagnostic.summary}; {error_type})."
+    ) from None
+
 
 def _instrument_value(cfg: object, name: str, default: object) -> object:
     if isinstance(cfg, dict):
@@ -251,7 +292,11 @@ def fetch_proxy_chain(
     try:
         expirations = list(getattr(ticker, "options", []) or [])
     except Exception as exc:
-        raise RuntimeError(f"Failed to retrieve {proxy_symbol} expiration dates: {exc}") from exc
+        diagnostic = diagnose_provider_failure(exc)
+        raise RuntimeError(
+            f"Failed to retrieve {proxy_symbol} expiration dates "
+            f"[failure_category={diagnostic.category}; exception_type={type(exc).__name__}]."
+        ) from None
     if not expirations:
         raise DataQualityError(f"No option expirations returned for {proxy_symbol}.")
 
@@ -277,7 +322,8 @@ def fetch_proxy_chain(
         try:
             chain = ticker.option_chain(exp_str)
         except Exception as exc:
-            fetch_errors.append(f"{exp_str}: {exc}")
+            diagnostic = diagnose_provider_failure(exc)
+            fetch_errors.append(f"{exp_str}: {diagnostic.category} ({type(exc).__name__})")
             continue
 
         for opt_type, leg_df in (("CALL", chain.calls), ("PUT", chain.puts)):
