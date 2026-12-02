@@ -125,7 +125,7 @@ def evaluate_swing_alerts(
                 severity="INFO",
                 trigger_type="EXTREME_PUT_CALL_RATIO",
                 message=(
-                    f"{summary.target_symbol} Put/Call OI ratio is elevated at {pcr:.2f}x "
+                    f"{'Gold options proxy (GLD)' if summary.target_symbol == 'XAUUSD' else summary.target_symbol} Put/Call OI ratio is elevated at {pcr:.2f}x "
                     f"(threshold {pcr_thresh:.2f}x). Heavy downside hedging detected."
                 ),
             )
