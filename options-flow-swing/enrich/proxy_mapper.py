@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+from provider_diagnostics import diagnose_provider_failure
 
 from config.settings import (
     GOLD_REFERENCE_BAR_MINUTES,
@@ -37,27 +40,53 @@ def _latest_close(
     """Fetch a positive price only when its source bar timestamp is recent enough."""
     t = yf.Ticker(ticker)
     now = _utc_timestamp(now_utc)
+    failure_categories: list[str] = []
 
     for period, interval in [("2d", "5m"), ("5d", "1h"), ("5d", "1d")]:
         try:
-            hist = t.history(period=period, interval=interval)
-            if hist.empty or "Close" not in hist:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*raise_errors.*deprecated.*",
+                    category=DeprecationWarning,
+                )
+                hist = t.history(
+                    period=period,
+                    interval=interval,
+                    raise_errors=True,
+                )
+            if hist is None or hist.empty:
+                failure_categories.append("empty_response")
+                continue
+            if "Close" not in hist.columns:
+                failure_categories.append("invalid_data")
                 continue
             closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
             if closes.empty:
+                failure_categories.append("invalid_data")
                 continue
             price = float(closes.iloc[-1])
             source_time = pd.to_datetime(closes.index[-1], errors="coerce", utc=True)
             if not np.isfinite(price) or price <= 0 or pd.isna(source_time):
+                failure_categories.append("invalid_data")
                 continue
             age_hours = (now - source_time).total_seconds() / 3600.0
             if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
+                failure_categories.append("stale_data")
                 continue
             if age_hours > max_age_hours:
+                failure_categories.append("stale_data")
                 continue
             return price
-        except Exception:
-            continue
+        except Exception as exc:
+            failure_categories.append(diagnose_provider_failure(exc).category)
+
+    _LOGGER.warning(
+        "Proxy reference history unavailable for %s across configured intervals; "
+        "failure_categories=%s.",
+        ticker,
+        ",".join(dict.fromkeys(failure_categories)) or "provider_error",
+    )
     return None
 
 
@@ -67,18 +96,24 @@ def _fetch_intraday_history_with_retry(ticker: str) -> pd.DataFrame:
 
     Retries provider exceptions and empty responses up to three attempts with
     exponential backoff (1s, then 2s). The ticker is never changed and no
-    alternate contract is substituted. Data-quality and timestamp validation
-    remain the responsibility of the caller.
+    alternate contract is substituted. Logs expose safe failure categories only.
     """
     last_error: Exception | None = None
 
     for attempt in range(1, _GOLD_HISTORY_MAX_ATTEMPTS + 1):
         try:
-            history = yf.Ticker(ticker).history(
-                period="2d",
-                interval=GOLD_REFERENCE_INTERVAL,
-                auto_adjust=False,
-            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*raise_errors.*deprecated.*",
+                    category=DeprecationWarning,
+                )
+                history = yf.Ticker(ticker).history(
+                    period="2d",
+                    interval=GOLD_REFERENCE_INTERVAL,
+                    auto_adjust=False,
+                    raise_errors=True,
+                )
             if history is None or history.empty:
                 raise RuntimeError(
                     f"Yahoo returned an empty {GOLD_REFERENCE_INTERVAL} history response."
@@ -86,26 +121,41 @@ def _fetch_intraday_history_with_retry(ticker: str) -> pd.DataFrame:
             return history
         except Exception as exc:
             last_error = exc
-            if attempt >= _GOLD_HISTORY_MAX_ATTEMPTS:
-                break
+            diagnostic = diagnose_provider_failure(exc)
+            if attempt < _GOLD_HISTORY_MAX_ATTEMPTS:
+                delay_seconds = _GOLD_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+                _LOGGER.warning(
+                    "Intraday history fetch for %s (%s) failed on attempt %d/%d "
+                    "[failure_category=%s, summary=%s, exception_type=%s]; retrying in %.1fs.",
+                    ticker,
+                    GOLD_REFERENCE_INTERVAL,
+                    attempt,
+                    _GOLD_HISTORY_MAX_ATTEMPTS,
+                    diagnostic.category,
+                    diagnostic.summary,
+                    type(exc).__name__,
+                    delay_seconds,
+                )
+                time.sleep(delay_seconds)
+            else:
+                _LOGGER.error(
+                    "Intraday history fetch for %s (%s) exhausted %d attempts "
+                    "[failure_category=%s, summary=%s, exception_type=%s].",
+                    ticker,
+                    GOLD_REFERENCE_INTERVAL,
+                    _GOLD_HISTORY_MAX_ATTEMPTS,
+                    diagnostic.category,
+                    diagnostic.summary,
+                    type(exc).__name__,
+                )
 
-            delay_seconds = _GOLD_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
-            _LOGGER.warning(
-                "Intraday history fetch for %s failed on attempt %d/%d "
-                "(%s: %s); retrying in %.1fs.",
-                ticker,
-                attempt,
-                _GOLD_HISTORY_MAX_ATTEMPTS,
-                type(exc).__name__,
-                exc,
-                delay_seconds,
-            )
-            time.sleep(delay_seconds)
-
+    final_diagnostic = diagnose_provider_failure(last_error)
+    error_type = type(last_error).__name__ if last_error is not None else "UnknownError"
     raise RuntimeError(
         f"Failed to fetch {GOLD_REFERENCE_INTERVAL} bars for {ticker} "
-        f"after {_GOLD_HISTORY_MAX_ATTEMPTS} attempts. Last error: {last_error}"
-    ) from last_error
+        f"after {_GOLD_HISTORY_MAX_ATTEMPTS} attempts. Last failure: "
+        f"{final_diagnostic.category} ({final_diagnostic.summary}; {error_type})."
+    ) from None
 
 
 def _completed_intraday_bars(
