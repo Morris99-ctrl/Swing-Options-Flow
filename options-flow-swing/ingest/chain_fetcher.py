@@ -147,7 +147,7 @@ def _get_proxy_spot(
         details = "; ".join([*stale_reasons, details])
 
     raise RuntimeError(
-        f"No fresh, valid timestamped market price available for {proxy_symbol}: {details}. "
+        f"No valid timestamped market price available for {proxy_symbol}: {details}. "
         "Refusing synthetic fallback."
     )
 
