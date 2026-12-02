@@ -801,7 +801,7 @@ def test_gold_reference_pair_rejects_stale_completed_bars(monkeypatch: pytest.Mo
 def test_gold_reference_pair_rejects_unmatched_gc_and_gld_bar_times(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
-    now = datetime(2026, 12, 2, 16, 2, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 2, 16, 10, tzinfo=timezone.utc)
 
     class FakeTicker:
         def __init__(self, symbol: str):
