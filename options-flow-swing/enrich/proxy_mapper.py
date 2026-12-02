@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
+import time
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -14,6 +17,10 @@ from config.settings import (
     MAX_GOLD_REFERENCE_PAIR_SKEW_MINUTES,
     MAX_UNDERLYING_AGE_HOURS,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_GOLD_HISTORY_MAX_ATTEMPTS = 3
+_GOLD_HISTORY_RETRY_BASE_SECONDS = 1.0
 
 
 def _utc_timestamp(value: datetime | pd.Timestamp | None = None) -> pd.Timestamp:
@@ -54,6 +61,53 @@ def _latest_close(
     return None
 
 
+def _fetch_intraday_history_with_retry(ticker: str) -> pd.DataFrame:
+    """
+    Fetch one explicitly configured instrument's intraday history with bounded retries.
+
+    Retries provider exceptions and empty responses up to three attempts with
+    exponential backoff (1s, then 2s). The ticker is never changed and no
+    alternate contract is substituted. Data-quality and timestamp validation
+    remain the responsibility of the caller.
+    """
+    last_error: Exception | None = None
+
+    for attempt in range(1, _GOLD_HISTORY_MAX_ATTEMPTS + 1):
+        try:
+            history = yf.Ticker(ticker).history(
+                period="2d",
+                interval=GOLD_REFERENCE_INTERVAL,
+                auto_adjust=False,
+            )
+            if history is None or history.empty:
+                raise RuntimeError(
+                    f"Yahoo returned an empty {GOLD_REFERENCE_INTERVAL} history response."
+                )
+            return history
+        except Exception as exc:
+            last_error = exc
+            if attempt >= _GOLD_HISTORY_MAX_ATTEMPTS:
+                break
+
+            delay_seconds = _GOLD_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+            _LOGGER.warning(
+                "Intraday history fetch for %s failed on attempt %d/%d "
+                "(%s: %s); retrying in %.1fs.",
+                ticker,
+                attempt,
+                _GOLD_HISTORY_MAX_ATTEMPTS,
+                type(exc).__name__,
+                exc,
+                delay_seconds,
+            )
+            time.sleep(delay_seconds)
+
+    raise RuntimeError(
+        f"Failed to fetch {GOLD_REFERENCE_INTERVAL} bars for {ticker} "
+        f"after {_GOLD_HISTORY_MAX_ATTEMPTS} attempts. Last error: {last_error}"
+    ) from last_error
+
+
 def _completed_intraday_bars(
     ticker: str,
     *,
@@ -67,16 +121,9 @@ def _completed_intraday_bars(
     the real bar-end time for cross-instrument matching and audit.
     """
     now = _utc_timestamp(now_utc)
-    try:
-        history = yf.Ticker(ticker).history(
-            period="2d",
-            interval=GOLD_REFERENCE_INTERVAL,
-            auto_adjust=False,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"Failed to fetch {GOLD_REFERENCE_INTERVAL} bars for {ticker}: {exc}") from exc
+    history = _fetch_intraday_history_with_retry(ticker)
 
-    if history.empty or "Close" not in history.columns:
+    if "Close" not in history.columns:
         raise RuntimeError(f"No {GOLD_REFERENCE_INTERVAL} bars returned for {ticker}.")
 
     starts = pd.to_datetime(history.index, errors="coerce", utc=True)
