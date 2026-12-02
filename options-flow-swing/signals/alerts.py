@@ -50,6 +50,8 @@ def evaluate_swing_alerts(
     alerts: list[SwingAlert] = []
 
     spot = _safe_float(getattr(summary, "broker_spot_est", None), 0.0) or 0.0
+    reference_symbol = getattr(summary, "reference_symbol", None) or summary.target_symbol
+    reference_kind = "futures-equivalent reference" if summary.target_symbol == "XAUUSD" else "spot"
     if spot <= 0.0:
         return alerts
 
@@ -69,7 +71,7 @@ def evaluate_swing_alerts(
                     severity="ACTIONABLE",
                     trigger_type="GAMMA_FLIP_PROXIMITY",
                     message=(
-                        f"{summary.target_symbol} spot ({spot:,.2f}) is within {flip_dist_pct:.2f}% of "
+                        f"{reference_symbol} {reference_kind} ({spot:,.2f}) is within {flip_dist_pct:.2f}% of "
                         f"Gamma Flip ({gamma_flip:,.2f}). Current regime: {summary.regime}."
                     ),
                 )
@@ -87,7 +89,7 @@ def evaluate_swing_alerts(
                     severity="ACTIONABLE",
                     trigger_type="PUT_WALL_ZONE",
                     message=(
-                        f"{summary.target_symbol} spot ({spot:,.2f}) is inside the Put Wall support zone "
+                        f"{reference_symbol} {reference_kind} ({spot:,.2f}) is inside the Put Wall support zone "
                         f"({put_wall:,.2f} / {summary.proxy_symbol} {summary.put_wall_proxy}). "
                         f"Watch for multi-day bullish reversal confirmation."
                     ),
@@ -106,7 +108,7 @@ def evaluate_swing_alerts(
                     severity="WATCH",
                     trigger_type="CALL_WALL_ZONE",
                     message=(
-                        f"{summary.target_symbol} spot ({spot:,.2f}) is testing the Call Wall "
+                        f"{reference_symbol} {reference_kind} ({spot:,.2f}) is testing the Call Wall "
                         f"({call_wall:,.2f} / {summary.proxy_symbol} {summary.call_wall_proxy}). "
                         f"In {summary.regime}, monitor for breakout vs. profit-taking."
                     ),
@@ -133,11 +135,38 @@ def evaluate_swing_alerts(
 
 
 def format_daily_swing_brief(summary: SwingLevelSummary, alerts: list[SwingAlert]) -> str:
-    """Formats a concise multi-day swing summary suitable for Telegram, Discord, or terminal."""
+    """Formats a concise multi-day swing summary with explicit reference-price units."""
     flip_str = f"{summary.gamma_flip_broker:,.2f} ({summary.gamma_flip_proxy})" if summary.gamma_flip_broker else "N/A"
+    reference_symbol = getattr(summary, "reference_symbol", None) or summary.target_symbol
+    is_gc_native = summary.target_symbol == "XAUUSD"
+    if is_gc_native:
+        title = f"Gold Options Proxy · {reference_symbol} Equivalent"
+        reference_line = (
+            f"• GC futures-equivalent ref: `{summary.broker_spot_est:,.2f}` "
+            f"({summary.proxy_symbol}: `{summary.proxy_spot:,.2f}` | GC/GLD ratio: `{summary.conversion_ratio:.6f}`)"
+        )
+        source_line = (
+            f"• Source bars UTC: GC `{summary.reference_asof_utc}` "
+            f"({summary.reference_age_minutes:.1f}m old) | GLD `{summary.proxy_asof_utc}` "
+            f"({summary.proxy_age_minutes:.1f}m old)"
+        ) if summary.reference_asof_utc and summary.proxy_asof_utc else "• Source bars: timestamp metadata unavailable"
+        mapping_warning = (
+            "• Mapping note: levels are derived from GLD options and scaled into GC futures-equivalent "
+            "price space. They are NOT COMEX GC options positioning or XAUUSD spot levels. "
+            "Manually subtract your contemporaneous GC−XAUUSD difference to compare with your broker."
+        )
+    else:
+        title = f"{summary.target_symbol} Swing Options Brief"
+        reference_line = (
+            f"• Spot Ref: `{summary.broker_spot_est:,.2f}` "
+            f"({summary.proxy_symbol}: `{summary.proxy_spot:,.2f}` | Ratio: `{summary.conversion_ratio:.4f}`)"
+        )
+        source_line = ""
+        mapping_warning = ""
     lines = [
-        f"📊 *{summary.target_symbol} Swing Options Brief* ({summary.snapshot_date})",
-        f"• Broker Spot Ref: `{summary.broker_spot_est:,.2f}` ({summary.proxy_symbol}: `{summary.proxy_spot:,.2f}` | Ratio: `{summary.conversion_ratio:.4f}`)",
+        f"📊 *{title}* ({summary.snapshot_date})",
+        reference_line,
+        *([source_line, mapping_warning] if is_gc_native else []),
         f"• Regime: *{summary.regime}* (Net GEX: `${summary.total_net_gex_m:,.2f}M`)",
         f"• Gamma Flip: `{flip_str}`",
         f"• Call Wall: `{summary.call_wall_broker:,.2f}` ({summary.proxy_symbol} `{summary.call_wall_proxy}`)",
@@ -151,7 +180,6 @@ def format_daily_swing_brief(summary: SwingLevelSummary, alerts: list[SwingAlert
     else:
         lines.append("\n✅ No immediate threshold breaches; monitor swing levels.")
     return "\n".join(lines)
-
 
 def send_telegram_alert(text: str, bot_token: str | None = None, chat_id: str | None = None) -> bool:
     token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN")
