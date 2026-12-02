@@ -654,7 +654,7 @@ def test_gold_basis_helper_never_infers_spot_from_gld_multiplier(monkeypatch: py
     now = pd.Timestamp.now(tz="UTC")
 
     def fake_close(symbol: str):
-        return (2000.0, now) if symbol == "GC=F" else (180.0, now)
+        return (2000.0, now) if symbol == gold_mod.GOLD_FUTURES_SYMBOL else (180.0, now)
 
     monkeypatch.setattr(gold_mod, "_latest_close", fake_close)
     uncalibrated = gold_mod.get_live_gold_basis()
@@ -670,148 +670,171 @@ def test_gold_basis_helper_never_infers_spot_from_gld_multiplier(monkeypatch: py
     assert calibrated.gld_to_xau_ratio == pytest.approx(round(1987.5 / 180.0, 4))
 
 
-def test_xau_proxy_calibration_requires_timestamped_basis_or_broker_override(monkeypatch: pytest.MonkeyPatch):
+def test_xau_proxy_calibration_maps_gld_options_to_explicit_gc_contract(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
-    now = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
-    futures_asof = pd.Timestamp(now - timedelta(minutes=2))
-    prices = {"GLD": 180.0, "^NDX": 25000.0}
-    monkeypatch.setattr(proxy_mod, "_latest_close", lambda symbol, **kwargs: prices.get(symbol))
-    monkeypatch.setattr(
-        proxy_mod,
-        "_latest_completed_futures_close",
-        lambda symbol, **kwargs: (2000.0, futures_asof),
+    now = datetime(2026, 12, 2, 16, 2, tzinfo=timezone.utc)
+    starts = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-12-02T15:50:00Z"),
+            pd.Timestamp("2026-12-02T15:55:00Z"),
+        ]
     )
 
-    with pytest.raises(RuntimeError, match="PULSEFLOW_GC_XAU_BASIS"):
-        proxy_mod.fetch_live_calibration(
-            target_symbol="XAUUSD",
-            proxy_symbol="GLD",
-            futures_symbol="GC=F",
-            now_utc=now,
-        )
+    class FakeTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
 
-    with pytest.raises(RuntimeError, match="PULSEFLOW_GC_XAU_BASIS_ASOF_UTC"):
-        proxy_mod.fetch_live_calibration(
-            target_symbol="XAUUSD",
-            proxy_symbol="GLD",
-            futures_symbol="GC=F",
-            fallback_gold_basis=12.5,
-            now_utc=now,
-        )
+        def history(self, **kwargs):
+            assert kwargs["interval"] == "5m"
+            if self.symbol == "GCG27.CMX":
+                return pd.DataFrame({"Close": [1990.0, 2000.0]}, index=starts)
+            if self.symbol == "GLD":
+                return pd.DataFrame({"Close": [179.0, 180.0]}, index=starts)
+            raise AssertionError(f"Unexpected ticker: {self.symbol}")
 
-    basis_asof = (now - timedelta(minutes=3)).isoformat()
-    manual = proxy_mod.fetch_live_calibration(
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", FakeTicker)
+    cal = proxy_mod.fetch_live_calibration(
         target_symbol="XAUUSD",
         proxy_symbol="GLD",
-        futures_symbol="GC=F",
-        fallback_gold_basis=12.5,
-        fallback_gold_basis_asof_utc=basis_asof,
+        futures_symbol="GCG27.CMX",
         now_utc=now,
     )
-    assert manual.broker_spot == pytest.approx(1987.5)
-    assert manual.futures_basis == pytest.approx(12.5)
-    assert manual.futures_symbol == "GC=F"
-    assert manual.futures_asof_utc == futures_asof.isoformat()
-    assert manual.futures_age_minutes == pytest.approx(2.0)
-    assert manual.manual_basis == pytest.approx(12.5)
-    assert manual.manual_basis_asof_utc == pd.Timestamp(basis_asof).isoformat()
-    assert manual.manual_basis_age_minutes == pytest.approx(3.0)
-    assert manual.calibration_method == "MANUAL_GC_XAU_BASIS"
 
-    broker = proxy_mod.fetch_live_calibration(
-        target_symbol="XAUUSD",
-        proxy_symbol="GLD",
-        broker_spot_override=1980.0,
-        futures_symbol="GC=F",
-        now_utc=now,
-    )
-    assert broker.broker_spot == pytest.approx(1980.0)
-    assert broker.calibration_method == "BROKER_SPOT_OVERRIDE"
-    assert broker.manual_basis is None
+    assert cal.reference_price == pytest.approx(2000.0)
+    assert cal.broker_spot == pytest.approx(2000.0)  # backward-compatible alias; not XAUUSD spot
+    assert cal.proxy_spot == pytest.approx(180.0)
+    assert cal.ratio == pytest.approx(2000.0 / 180.0)
+    assert cal.reference_symbol == "GCG27.CMX"
+    assert cal.reference_asof_utc == "2026-12-02T16:00:00+00:00"
+    assert cal.proxy_asof_utc == "2026-12-02T16:00:00+00:00"
+    assert cal.reference_age_minutes == pytest.approx(2.0)
+    assert cal.proxy_age_minutes == pytest.approx(2.0)
+    assert cal.calibration_method == "GLD_TO_GC_FUTURES_EQUIVALENT"
 
 
-def test_latest_completed_futures_close_skips_in_progress_five_minute_bar(monkeypatch: pytest.MonkeyPatch):
+def test_gold_reference_pair_skips_in_progress_five_minute_bars(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
-    now = datetime(2026, 12, 1, 15, 7, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 2, 15, 7, tzinfo=timezone.utc)
+    starts = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-12-02T15:00:00Z"),
+            pd.Timestamp("2026-12-02T15:05:00Z"),
+        ]
+    )
+
+    class FakeTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            if self.symbol == "GCG27.CMX":
+                return pd.DataFrame({"Close": [3658.5, 3644.4]}, index=starts)
+            if self.symbol == "GLD":
+                return pd.DataFrame({"Close": [333.0, 333.5]}, index=starts)
+            raise AssertionError(f"Unexpected ticker: {self.symbol}")
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", FakeTicker)
+    gc, gld, gc_asof, gld_asof = proxy_mod._latest_aligned_gold_reference(
+        "GCG27.CMX", "GLD", now_utc=now
+    )
+
+    # The 15:05-15:10 candles are still forming at 15:07; use 15:00-15:05.
+    assert gc == pytest.approx(3658.5)
+    assert gld == pytest.approx(333.0)
+    assert gc_asof == pd.Timestamp("2026-12-02T15:05:00Z")
+    assert gld_asof == pd.Timestamp("2026-12-02T15:05:00Z")
+
+
+def test_gold_reference_pair_rejects_stale_completed_bars(monkeypatch: pytest.MonkeyPatch):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 2, 16, 30, tzinfo=timezone.utc)
+    index = pd.DatetimeIndex([pd.Timestamp("2026-12-02T16:00:00Z")])
 
     class FakeTicker:
         def history(self, **kwargs):
-            assert kwargs["interval"] == "5m"
-            return pd.DataFrame(
-                {"Close": [3658.5, 3644.4]},
-                index=pd.DatetimeIndex(
-                    [
-                        pd.Timestamp("2026-12-01T15:00:00Z"),
-                        pd.Timestamp("2026-12-01T15:05:00Z"),
-                    ]
-                ),
-            )
+            return pd.DataFrame({"Close": [2000.0]}, index=index)
 
     monkeypatch.setattr(proxy_mod.yf, "Ticker", lambda symbol: FakeTicker())
-    price, source_time = proxy_mod._latest_completed_futures_close("GC=F", now_utc=now)
-
-    # The 15:05 candle is still forming at 15:07; use the completed 15:00-15:05 bar.
-    assert price == pytest.approx(3658.5)
-    assert source_time == pd.Timestamp("2026-12-01T15:05:00Z")
+    with pytest.raises(RuntimeError, match="bars are stale"):
+        proxy_mod._latest_aligned_gold_reference("GCG27.CMX", "GLD", now_utc=now)
 
 
-def test_latest_completed_futures_close_rejects_stale_bar_without_hourly_fallback(monkeypatch: pytest.MonkeyPatch):
+def test_gold_reference_pair_rejects_unmatched_gc_and_gld_bar_times(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
-    now = datetime(2026, 12, 1, 15, 7, tzinfo=timezone.utc)
-    calls = []
+    now = datetime(2026, 12, 2, 16, 2, tzinfo=timezone.utc)
 
     class FakeTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
         def history(self, **kwargs):
-            calls.append(kwargs)
-            assert kwargs["interval"] == "5m"
-            return pd.DataFrame(
-                {"Close": [3677.4]},
-                index=pd.DatetimeIndex([pd.Timestamp("2026-12-01T14:55:00Z")]),
-            )
+            if self.symbol == "GCG27.CMX":
+                idx = pd.DatetimeIndex([pd.Timestamp("2026-12-02T15:50:00Z")])
+            else:
+                idx = pd.DatetimeIndex([pd.Timestamp("2026-12-02T16:00:00Z")])
+            return pd.DataFrame({"Close": [2000.0]}, index=idx)
 
-    monkeypatch.setattr(proxy_mod.yf, "Ticker", lambda symbol: FakeTicker())
-    with pytest.raises(RuntimeError, match="stale futures calibration"):
-        proxy_mod._latest_completed_futures_close("GC=F", now_utc=now)
-
-    assert len(calls) == 1
-    assert calls[0]["interval"] == "5m"
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", FakeTicker)
+    with pytest.raises(RuntimeError, match="No timestamp-aligned"):
+        proxy_mod._latest_aligned_gold_reference("GCG27.CMX", "GLD", now_utc=now)
 
 
-def test_xau_calibration_rejects_stale_or_misaligned_manual_basis(monkeypatch: pytest.MonkeyPatch):
+def test_xau_calibration_rejects_broker_spot_override_in_futures_native_mode(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
-    now = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
-    futures_asof = pd.Timestamp(now - timedelta(minutes=2))
-    monkeypatch.setattr(proxy_mod, "_latest_close", lambda symbol, **kwargs: 180.0)
-    monkeypatch.setattr(
-        proxy_mod,
-        "_latest_completed_futures_close",
-        lambda symbol, **kwargs: (2000.0, futures_asof),
+    with pytest.raises(ValueError, match="futures-native"):
+        proxy_mod.fetch_live_calibration(
+            target_symbol="XAUUSD",
+            proxy_symbol="GLD",
+            broker_spot_override=3635.0,
+            futures_symbol="GCG27.CMX",
+        )
+
+
+def test_gold_alerts_and_brief_never_label_gc_equivalents_as_xauusd_spot():
+    from signals.alerts import evaluate_swing_alerts, format_daily_swing_brief
+    from signals.swing_levels import SwingLevelSummary
+
+    summary = SwingLevelSummary(
+        target_symbol="XAUUSD",
+        proxy_symbol="GLD",
+        snapshot_date="2026-12-02",
+        proxy_spot=360.0,
+        broker_spot_est=4000.0,
+        conversion_ratio=4000.0 / 360.0,
+        total_net_gex_m=-12.0,
+        regime="NEGATIVE_GAMMA (Trend / Expansion)",
+        put_call_oi_ratio=1.2,
+        call_wall_proxy=370.0,
+        call_wall_broker=4111.11,
+        put_wall_proxy=350.0,
+        put_wall_broker=3888.89,
+        gamma_flip_proxy=360.0,
+        gamma_flip_broker=4000.0,
+        top_gex_magnet_proxy=370.0,
+        top_gex_magnet_broker=4111.11,
+        reference_symbol="GCG27.CMX",
+        reference_asof_utc="2026-12-02T15:55:00+00:00",
+        proxy_asof_utc="2026-12-02T15:55:00+00:00",
+        reference_age_minutes=4.0,
+        proxy_age_minutes=4.0,
+        calibration_method="GLD_TO_GC_FUTURES_EQUIVALENT",
     )
 
-    with pytest.raises(RuntimeError, match="basis is .* minutes old"):
-        proxy_mod.fetch_live_calibration(
-            target_symbol="XAUUSD",
-            proxy_symbol="GLD",
-            futures_symbol="GC=F",
-            fallback_gold_basis=12.5,
-            fallback_gold_basis_asof_utc=(now - timedelta(minutes=31)).isoformat(),
-            now_utc=now,
-        )
+    alerts = evaluate_swing_alerts(summary, flip_proximity_pct=0.1)
+    assert alerts
+    assert "GCG27.CMX futures-equivalent reference" in alerts[0].message
+    assert "XAUUSD spot" not in alerts[0].message
 
-    with pytest.raises(RuntimeError, match="differs from the selected GC futures bar-end"):
-        proxy_mod.fetch_live_calibration(
-            target_symbol="XAUUSD",
-            proxy_symbol="GLD",
-            futures_symbol="GC=F",
-            fallback_gold_basis=12.5,
-            fallback_gold_basis_asof_utc=(now - timedelta(minutes=20)).isoformat(),
-            now_utc=now,
-        )
-
+    brief = format_daily_swing_brief(summary, alerts)
+    assert "GC futures-equivalent ref" in brief
+    assert "NOT COMEX GC options GEX and not XAUUSD spot levels" in brief
+    assert "GCG27.CMX" in brief
+    assert "Broker Spot Ref" not in brief
 
 def test_cme_csv_translation_requires_explicit_basis(tmp_path: Path):
     from ingest.cme_gold_fetcher import load_cme_gold_options_csv
