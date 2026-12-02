@@ -24,6 +24,7 @@ from backtest.paper_journal import (
 )
 from backtest.swing_backtest import evaluate_historical_wall_reactions, run_swing_regime_backtest
 from config.settings import (
+    GOLD_FUTURES_SYMBOL,
     MAX_CHAIN_AGE_HOURS,
     MAX_FUTURE_TIMESTAMP_SKEW_MINUTES,
     MAX_UNDERLYING_AGE_HOURS,
@@ -34,7 +35,6 @@ from enrich.gold_flow_enrichment import SkewRegime
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from enrich.swing_profile_builder import build_enriched_strike_profile
 from ingest.chain_fetcher import ingest_all_swing_chains
-from ingest.cme_gold_fetcher import get_live_gold_basis
 from signals.alerts import (
     evaluate_swing_alerts,
     format_daily_swing_brief,
@@ -56,8 +56,6 @@ for key, default in [
     ("journal_stop_px", None),
     ("last_selected_strike_msg", ""),
     ("active_journal_symbol", None),
-    ("xau_gc_basis_val", 0.0),
-    ("xau_gc_basis_asof_val", ""),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -365,15 +363,16 @@ def render_sleek_header_and_kpis(
         <div class="hero-shell">
           <div class="hero-title">Swing Options Flow Terminal · {summary.target_symbol}</div>
           <div class="hero-sub">
-            DTE-Weighted GEX, ΔOI &amp; Skew Architecture via <b>{summary.proxy_symbol}</b> ·
-            Snapshot: <b>{summary.snapshot_date}</b> · Skew: <b>{skew.label}</b> (RR: <b>{rr_str}</b>)
+            DTE-Weighted GEX, ΔOI &amp; Skew via <b>{summary.proxy_symbol}</b> ·
+            mapped reference: <b>{summary.reference_symbol}</b> · Snapshot: <b>{summary.snapshot_date}</b> ·
+            Skew: <b>{skew.label}</b> (RR: <b>{rr_str}</b>)
           </div>
         </div>
         <div class="swing-grid">
           <div class="glossy-card">
-            <div class="card-label">{summary.target_symbol} Spot Ref</div>
+            <div class="card-label">{summary.reference_symbol} Reference</div>
             <div class="card-value">{summary.broker_spot_est:,.2f}</div>
-            <div class="card-sub">{summary.proxy_symbol} {summary.proxy_spot:,.2f} · ×{summary.conversion_ratio:.2f}</div>
+            <div class="card-sub">{summary.proxy_symbol} {summary.proxy_spot:,.2f} · ×{summary.conversion_ratio:.4f}</div>
           </div>
           <div class="glossy-card">
             <div class="card-label">Raw Net GEX ($M / 1%)</div>
@@ -415,7 +414,7 @@ def render_3d_strike_ladder(
 ) -> None:
     """Renders an interactive 3D strike depth ladder with DTE-weighted GEX, ΔOI, and fresh-flow tags."""
     df = strike_gex.copy()
-    df["dist_pct"] = ((df["broker_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
+    df["dist_pct"] = ((df["reference_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
     df = df.reindex(df["dist_pct"].abs().sort_values().index).head(max_rows)
     df = df.sort_values("broker_level", ascending=False).reset_index(drop=True)
 
@@ -425,7 +424,7 @@ def render_3d_strike_ladder(
 
     ladder_rows = []
     for _, r in df.iterrows():
-        lvl = float(r["broker_level"])
+        lvl = float(r["reference_level"])
         strike_val = float(r["strike"])
         gex_val = float(r[gex_col])
         gex_m = gex_val / 1e6
@@ -469,7 +468,7 @@ def render_3d_strike_ladder(
     gex_metric_label = "Swing GEX (DTE-Wt)" if use_swing_gex else "Raw Net GEX"
     payload_json = json.dumps(
         {
-            "symbol": summary.target_symbol,
+            "symbol": summary.reference_symbol,
             "proxy": summary.proxy_symbol,
             "spot": summary.broker_spot_est,
             "regime": summary.regime,
@@ -619,7 +618,7 @@ def render_3d_strike_ladder(
         <body>
           <div class="ladder-wrap">
             <div class="ladder-top">
-              <div class="ladder-title">🧊 3D Strike Depth Ladder · {summary.target_symbol} ({gex_metric_label})</div>
+              <div class="ladder-title">🧊 3D Strike Depth Ladder · {summary.reference_symbol} ({gex_metric_label})</div>
               <div class="filter-btns">
                 <button class="btn-3d active" id="btnAll" onclick="setFilter('ALL')">All Nearby</button>
                 <button class="btn-3d" id="btnPos" onclick="setFilter('POS')">+GEX</button>
@@ -775,57 +774,31 @@ with st.sidebar:
                 st.rerun()
 
     st.divider()
-    st.subheader("Broker Spot Override (Optional)")
-    st.caption("Enter your CFD broker's current price for exact strike-to-chart alignment.")
-    use_override = st.checkbox("Override reference spot with broker price", value=False)
     broker_override_val = None
-    if use_override:
-        default_spot = 3675.0 if selected_symbol == "XAUUSD" else 26750.0
-        broker_override_val = st.number_input(
-            f"{selected_symbol} Broker Price",
-            min_value=1.0,
-            value=float(default_spot),
-            step=0.5,
+    if selected_symbol == "XAUUSD":
+        st.subheader("Gold Futures-Native Reference")
+        st.metric("Configured COMEX contract", GOLD_FUTURES_SYMBOL)
+        st.info(
+            "Gold levels are derived from GLD options and mapped into the selected GC futures "
+            "contract's price space using timestamp-aligned 5-minute GC/GLD bars. These are "
+            "GC-equivalent proxy levels, not COMEX GC options GEX and not XAUUSD spot."
         )
-
-    fallback_basis: float | None = None
-    fallback_basis_asof_utc: str | None = None
-    if selected_symbol == "XAUUSD" and not use_override:
-        basis_snap = load_gold_basis(None)
-        gc_str = f"{basis_snap.gc_front_price:,.2f}" if basis_snap.gc_front_price is not None else "N/A"
-        gld_str = f"{basis_snap.gld_price:,.2f}" if basis_snap.gld_price is not None else "N/A"
-        st.caption(f"Fresh reference closes — `GC=F`: **{gc_str}** | `GLD`: **{gld_str}**")
-        if basis_snap.gc_asof_utc:
-            st.caption(f"GC bar as-of: `{basis_snap.gc_asof_utc}`")
-        if basis_snap.gld_asof_utc:
-            st.caption(f"GLD bar as-of: `{basis_snap.gld_asof_utc}`")
-
-        st.warning(
-            "GC futures are not XAUUSD spot. PulseFlow will not assume a zero basis "
-            "or infer spot gold from GLD."
+        st.caption(
+            "The GC/GLD reference feed may be delayed. Both bars must match within 5 minutes "
+            "and be no more than 20 minutes old. Convert displayed GC levels to your XAUUSD "
+            "chart manually using a contemporaneous broker difference."
         )
-        use_manual_basis = st.checkbox("I have verified a manual GC − XAUUSD basis", value=False)
-        if use_manual_basis:
-            fallback_basis = st.number_input(
-                "GC Futures − Broker XAUUSD Basis ($)",
-                value=float(st.session_state["xau_gc_basis_val"]),
+    else:
+        st.subheader("Broker Spot Override (Optional)")
+        st.caption("Enter your CFD broker's current price for exact strike-to-chart alignment.")
+        use_override = st.checkbox("Override reference spot with broker price", value=False)
+        if use_override:
+            broker_override_val = st.number_input(
+                f"{selected_symbol} Broker Price",
+                min_value=1.0,
+                value=26750.0,
                 step=0.5,
-                help="Enter the observed GC futures price minus your broker's XAUUSD spot price.",
             )
-            st.session_state["xau_gc_basis_val"] = float(fallback_basis)
-            fallback_basis_asof_utc = st.text_input(
-                "Basis observation time (UTC, ISO-8601)",
-                value=st.session_state["xau_gc_basis_asof_val"],
-                placeholder="YYYY-MM-DDTHH:MM:SSZ",
-                help=(
-                    "Enter the UTC time when the paired GC and broker XAUUSD prices were observed. "
-                    "For an M1 candle stamped 18:07 EAT, use its candle-end time 15:08:00Z. "
-                    "The basis must be no more than 30 minutes old and within 5 minutes of the selected GC bar."
-                ),
-            ).strip() or None
-            st.session_state["xau_gc_basis_asof_val"] = fallback_basis_asof_utc or ""
-        else:
-            st.info("Supply a broker spot override above or explicitly enable a verified manual basis.")
 
     st.divider()
     st.subheader("⚡ GEX & Alert Settings")
@@ -846,28 +819,16 @@ def load_enriched_profiles() -> dict[str, pd.DataFrame]:
     return run_enrichment_for_latest_snapshot()
 
 
-@st.cache_data(ttl=300)
-def load_gold_basis(manual_basis: float | None) -> object:
-    return get_live_gold_basis(
-        broker_xau_spot=None,
-        manual_gc_minus_xau_basis=manual_basis,
-    )
-
-
 @st.cache_data(ttl=60)
 def load_swing_summary(
     strike_gex: pd.DataFrame,
     target_symbol: str,
     broker_override_val: float | None,
-    fallback_basis: float | None,
-    fallback_basis_asof_utc: str | None,
 ) -> SwingLevelSummary:
     return compute_swing_levels(
         strike_gex=strike_gex,
         target_symbol=target_symbol,
         broker_spot_override=broker_override_val,
-        fallback_gold_basis=fallback_basis,
-        fallback_gold_basis_asof_utc=fallback_basis_asof_utc,
     )
 
 
@@ -992,18 +953,16 @@ try:
         strike_gex,
         selected_symbol,
         broker_override_val,
-        fallback_basis,
-        fallback_basis_asof_utc,
     )
 except (RuntimeError, ValueError) as exc:
-    st.error(f"Broker-level calibration is unavailable: {exc}")
+    st.error(f"Reference-price mapping is unavailable: {exc}")
     st.info(
-        "For XAUUSD, enter a broker spot override or explicitly enable a verified manual GC − XAUUSD basis. "
-        "Do not assume the basis is zero."
+        "For Gold, PulseFlow requires fresh, completed and timestamp-aligned GC/GLD 5-minute bars. "
+        "It will not fall back to stale prices or estimate XAUUSD spot."
     )
     st.stop()
 
-strike_gex["broker_level"] = (strike_gex["strike"] * summary.conversion_ratio).round(2)
+strike_gex["reference_level"] = (strike_gex["strike"] * summary.conversion_ratio).round(2)
 
 strike_gex, skew, total_swing_gex_m = load_enriched_bundle(
     strike_gex,
@@ -1046,7 +1005,7 @@ with tab_gex:
     fig_gex = go.Figure()
     fig_gex.add_trace(
         go.Bar(
-            x=strike_gex["broker_level"],
+            x=strike_gex["reference_level"],
             y=strike_gex[plot_gex_col] / 1e6,
             marker_color=colors,
             name=plot_gex_label,
@@ -1060,7 +1019,7 @@ with tab_gex:
     )
 
     vline_specs = [
-        (summary.broker_spot_est, "Spot", "solid", "#22d3ee"),
+        (summary.broker_spot_est, summary.reference_symbol, "solid", "#22d3ee"),
     ]
     if summary.gamma_flip_broker:
         vline_specs.append((summary.gamma_flip_broker, "Gamma Flip", "dash", "#38bdf8"))
@@ -1106,8 +1065,8 @@ with tab_gex:
 
     apply_sleek_plotly_layout(
         fig_gex,
-        title=f"{selected_symbol} · {plot_gex_label} by Mapped Strike",
-        x_title=f"{selected_symbol} Chart Level",
+        title=f"{summary.reference_symbol} · GLD-derived {plot_gex_label} by Mapped Strike",
+        x_title=f"{summary.reference_symbol} Reference Level",
         y_title=f"{plot_gex_label} per 1% Move",
         height=480,
     )
@@ -1119,14 +1078,14 @@ with tab_3d:
 
     st.markdown("#### 🎯 Send a Strike Level to Paper Trade Form")
     nearby_df = strike_gex.copy()
-    nearby_df["dist_pct"] = ((nearby_df["broker_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
+    nearby_df["dist_pct"] = ((nearby_df["reference_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
     nearby_df = nearby_df.reindex(nearby_df["dist_pct"].abs().sort_values().index).head(ladder_rows_count)
     nearby_df = nearby_df.sort_values("broker_level", ascending=False).reset_index(drop=True)
 
     gex_col = "swing_gex" if (use_swing_gex and "swing_gex" in nearby_df.columns) else "net_gex"
     level_options: list[tuple[str, float]] = []
     for _, row in nearby_df.iterrows():
-        lvl = float(row["broker_level"])
+        lvl = float(row["reference_level"])
         p_strike = float(row["strike"])
         dist = float(row["dist_pct"])
         gex_m = float(row[gex_col]) / 1e6
@@ -1201,7 +1160,7 @@ with tab_oi:
     fig_oi = go.Figure()
     fig_oi.add_trace(
         go.Bar(
-            x=strike_gex["broker_level"],
+            x=strike_gex["reference_level"],
             y=strike_gex["call_oi"],
             name="Call OI",
             marker_color="#10b981",
@@ -1210,14 +1169,14 @@ with tab_oi:
     )
     fig_oi.add_trace(
         go.Bar(
-            x=strike_gex["broker_level"],
+            x=strike_gex["reference_level"],
             y=-strike_gex["put_oi"],
             name="Put OI (Shown Negative)",
             marker_color="#f43f5e",
             opacity=0.88,
         )
     )
-    fig_oi.add_vline(x=summary.broker_spot_est, line_dash="solid", line_color="#22d3ee", annotation_text="Spot")
+    fig_oi.add_vline(x=summary.broker_spot_est, line_dash="solid", line_color="#22d3ee", annotation_text=summary.reference_symbol)
     apply_sleek_plotly_layout(
         fig_oi,
         title=f"{selected_symbol} Call vs. Put Open Interest Walls",
