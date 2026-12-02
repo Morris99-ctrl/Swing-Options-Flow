@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 import run_daily_pipeline as pipeline
-from signals.alerts import SwingAlert
+from signals.alerts import SwingAlert, format_daily_swing_brief
 from signals.swing_levels import SwingLevelSummary
 
 
