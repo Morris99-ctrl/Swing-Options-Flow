@@ -328,3 +328,68 @@ def test_alert_history_atomic_replace_failure_preserves_original(
 
     assert path.read_text(encoding="utf-8") == original
     assert list(tmp_path.glob(f".{path.name}.*.tmp")) == []
+
+
+
+def test_daily_signal_snapshot_batch_upserts_all_instruments_atomically(tmp_path: Path):
+    path = tmp_path / "daily_swing_signals.jsonl"
+    journal.log_daily_signal_snapshots(
+        [
+            SignalSummaryStub("NAS100", "2026-12-02", 1),
+            SignalSummaryStub("XAUUSD", "2026-12-01", 8),
+        ],
+        path,
+    )
+
+    journal.log_daily_signal_snapshots(
+        [
+            SignalSummaryStub("NAS100", "2026-12-02", 2),
+            SignalSummaryStub("XAUUSD", "2026-12-02", 1),
+        ],
+        path,
+    )
+
+    records = _read_records(path)
+    keys = [(item["target_symbol"], item["snapshot_date"]) for item in records]
+    assert keys == [
+        ("NAS100", "2026-12-02"),
+        ("XAUUSD", "2026-12-01"),
+        ("XAUUSD", "2026-12-02"),
+    ]
+    assert records[0]["revision"] == 2
+
+
+def test_daily_signal_snapshot_batch_collapses_duplicate_input_keys(tmp_path: Path):
+    path = tmp_path / "daily_swing_signals.jsonl"
+    journal.log_daily_signal_snapshots(
+        [
+            SignalSummaryStub("NAS100", "2026-12-02", 1),
+            SignalSummaryStub("NAS100", "2026-12-02", 2),
+        ],
+        path,
+    )
+
+    records = _read_records(path)
+    assert len(records) == 1
+    assert records[0]["revision"] == 2
+
+
+def test_daily_signal_snapshot_batch_malformed_history_preserves_original(tmp_path: Path):
+    path = tmp_path / "daily_swing_signals.jsonl"
+    original = (
+        '{"target_symbol":"NAS100","snapshot_date":"2026-12-02","revision":1}\\n'
+        '{"broken":\\n'
+    )
+    path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="malformed JSON"):
+        journal.log_daily_signal_snapshots(
+            [
+                SignalSummaryStub("NAS100", "2026-12-02", 2),
+                SignalSummaryStub("XAUUSD", "2026-12-02", 1),
+            ],
+            path,
+        )
+
+    assert path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(f".{path.name}.*.tmp")) == []
