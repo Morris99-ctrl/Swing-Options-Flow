@@ -71,6 +71,22 @@ def _format_alert_batch_status(prepared: dict[str, tuple[object, list, str]]) ->
     )
 
 
+def _log_pipeline_blocked(
+    stage: str,
+    reason: str,
+    instrument: str | None = None,
+) -> None:
+    """Emit a concise, searchable summary before the detailed failure traceback."""
+    reason_summary = " ".join(str(reason).split())
+    instrument_context = f" | instrument={instrument}" if instrument else ""
+    log.error(
+        "PIPELINE BLOCKED | stage=%s%s | reason=%s",
+        stage,
+        instrument_context,
+        reason_summary,
+    )
+
+
 def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     """Run the EOD pipeline; only core data, preparation, or persistence failures invalidate signals."""
     run_start_utc = datetime.now(timezone.utc).isoformat()
@@ -79,32 +95,38 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     # Do not enrich yesterday's cache after today's provider fetch failed.
     try:
         saved = ingest_all_swing_chains()
-    except Exception:
+    except Exception as exc:
+        _log_pipeline_blocked("ingestion", f"{type(exc).__name__}: {exc}")
         log.exception("Market-data ingestion failed; no signals will be calculated or dispatched.")
         return False
 
     expected_symbols = set(SWING_INSTRUMENTS)
     if set(saved) != expected_symbols:
         missing = sorted(expected_symbols - set(saved))
-        log.error(
-            "Incomplete ingestion (received=%s, missing=%s); refusing to generate signals.",
-            sorted(saved),
-            missing,
+        _log_pipeline_blocked(
+            "ingestion_validation",
+            f"incomplete instrument set; received={sorted(saved)}, missing={missing}",
         )
         return False
 
     try:
         profiles = run_enrichment_for_latest_snapshot()
-    except Exception:
+    except Exception as exc:
+        _log_pipeline_blocked("enrichment", f"{type(exc).__name__}: {exc}")
         log.exception("Enrichment failed; refusing to generate or dispatch signals.")
         return False
 
     if set(profiles) != expected_symbols or any(
         profile is None or profile.empty for profile in profiles.values()
     ):
-        log.error(
-            "Enrichment did not produce fresh, non-empty profiles for every configured instrument; "
-            "refusing to generate or dispatch signals."
+        missing_profiles = sorted(expected_symbols - set(profiles))
+        empty_profiles = sorted(
+            symbol for symbol, profile in profiles.items()
+            if symbol in expected_symbols and (profile is None or profile.empty)
+        )
+        _log_pipeline_blocked(
+            "enrichment_validation",
+            f"profiles incomplete; missing={missing_profiles}, empty={empty_profiles}",
         )
         return False
 
@@ -116,7 +138,12 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
                 profiles[symbol],
                 symbol,
             )
-        except Exception:
+        except Exception as exc:
+            _log_pipeline_blocked(
+                "level_calculation",
+                f"{type(exc).__name__}: {exc}",
+                instrument=symbol,
+            )
             log.exception("[%s] Level calculation failed; refusing the entire alert batch.", symbol)
             return False
 
@@ -129,7 +156,12 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
             brief = format_daily_swing_brief(summary, alerts)
             prepared[symbol] = (summary, alerts, brief)
             batch_alerts.extend(alerts)
-        except Exception:
+        except Exception as exc:
+            _log_pipeline_blocked(
+                "signal_preparation",
+                f"{type(exc).__name__}: {exc}",
+                instrument=symbol,
+            )
             log.exception(
                 "[%s] Signal preparation failed; refusing to persist history or dispatch any part of the batch.",
                 symbol,
@@ -140,7 +172,8 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
     try:
         log_daily_signal_snapshots([item[0] for item in prepared.values()])
         log_alerts(batch_alerts)
-    except Exception:
+    except Exception as exc:
+        _log_pipeline_blocked("history_persistence", f"{type(exc).__name__}: {exc}")
         log.exception("Signal-history persistence failed; refusing webhook dispatch.")
         return False
 
@@ -228,7 +261,8 @@ if __name__ == "__main__":
     notify = "--notify" in sys.argv
     try:
         success = run_eod_pipeline(dispatch_webhooks=notify)
-    except Exception:
+    except Exception as exc:
+        _log_pipeline_blocked("unhandled", f"{type(exc).__name__}: {exc}")
         log.exception("Unhandled EOD pipeline failure.")
         success = False
     raise SystemExit(0 if success else 1)
