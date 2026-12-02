@@ -340,23 +340,23 @@ def test_paper_trade_rejects_invalid_directional_levels():
     from signals.swing_levels import SwingLevelSummary
 
     summary = SwingLevelSummary(
-        target_symbol="XAUUSD",
-        proxy_symbol="GLD",
+        target_symbol="NAS100",
+        proxy_symbol="QQQ",
         snapshot_date="2026-11-30",
-        proxy_spot=332.75,
-        broker_spot_est=3675.0,
-        conversion_ratio=11.046,
+        proxy_spot=663.75,
+        broker_spot_est=26750.0,
+        conversion_ratio=40.30,
         total_net_gex_m=1.0,
         regime="POSITIVE_GAMMA (Range / Mean Reversion)",
         put_call_oi_ratio=0.8,
-        call_wall_proxy=335.0,
-        call_wall_broker=3700.0,
-        put_wall_proxy=330.0,
-        put_wall_broker=3645.0,
+        call_wall_proxy=670.0,
+        call_wall_broker=27000.0,
+        put_wall_proxy=650.0,
+        put_wall_broker=26200.0,
         gamma_flip_proxy=None,
         gamma_flip_broker=None,
-        top_gex_magnet_proxy=335.0,
-        top_gex_magnet_broker=3700.0,
+        top_gex_magnet_proxy=670.0,
+        top_gex_magnet_broker=27000.0,
     )
 
     with pytest.raises(ValueError, match="LONG stop loss"):
@@ -377,6 +377,42 @@ def test_paper_trade_rejects_invalid_directional_levels():
             stop_broker_price=3700.0,
             target_broker_price=3680.0,
             csv_path=Path("unused.csv"),
+        )
+
+
+def test_gold_paper_journal_rejects_gc_equivalent_levels(tmp_path: Path):
+    from backtest.paper_journal import open_paper_trade
+    from signals.swing_levels import SwingLevelSummary
+
+    summary = SwingLevelSummary(
+        target_symbol="XAUUSD",
+        proxy_symbol="GLD",
+        snapshot_date="2026-12-02",
+        proxy_spot=360.0,
+        broker_spot_est=4000.0,
+        conversion_ratio=11.1111,
+        total_net_gex_m=-12.0,
+        regime="NEGATIVE_GAMMA (Trend / Expansion)",
+        put_call_oi_ratio=1.2,
+        call_wall_proxy=370.0,
+        call_wall_broker=4111.11,
+        put_wall_proxy=350.0,
+        put_wall_broker=3888.89,
+        gamma_flip_proxy=360.0,
+        gamma_flip_broker=4000.0,
+        top_gex_magnet_proxy=370.0,
+        top_gex_magnet_broker=4111.11,
+        reference_symbol="GCG27.CMX",
+    )
+
+    with pytest.raises(ValueError, match="disabled in futures-native mode"):
+        open_paper_trade(
+            summary=summary,
+            direction="LONG",
+            entry_broker_price=4000.0,
+            stop_broker_price=3900.0,
+            target_broker_price=4100.0,
+            csv_path=tmp_path / "should_not_be_created.csv",
         )
 
 
