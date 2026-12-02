@@ -416,7 +416,7 @@ def render_3d_strike_ladder(
     df = strike_gex.copy()
     df["dist_pct"] = ((df["reference_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
     df = df.reindex(df["dist_pct"].abs().sort_values().index).head(max_rows)
-    df = df.sort_values("broker_level", ascending=False).reset_index(drop=True)
+    df = df.sort_values("reference_level", ascending=False).reset_index(drop=True)
 
     gex_col = "swing_gex" if (use_swing_gex and "swing_gex" in df.columns) else "net_gex"
     max_abs_gex = max(float(df[gex_col].abs().max()), 1.0)
@@ -1011,7 +1011,7 @@ with tab_gex:
             name=plot_gex_label,
             customdata=strike_gex[["strike", "call_oi", "put_oi", "net_delta_oi"]],
             hovertemplate=(
-                f"<b>{selected_symbol}: %{{x:,.2f}}</b> ({summary.proxy_symbol} %{{customdata[0]}})<br>"
+                f"<b>{summary.reference_symbol}: %{{x:,.2f}}</b> ({summary.proxy_symbol} %{{customdata[0]}})<br>"
                 f"{plot_gex_label}: $%{{y:.2f}}M<br>"
                 "Call OI: %{customdata[1]:,} | Put OI: %{customdata[2]:,} | Net ΔOI: %{customdata[3]:+,}<extra></extra>"
             ),
@@ -1027,8 +1027,8 @@ with tab_gex:
     vline_specs.append((summary.put_wall_broker, "Put Wall", "dot", "#fb7185"))
 
     sorted_specs = sorted(vline_specs, key=lambda item: float(item[0]))
-    x_min = float(strike_gex["strike"].min()) if not strike_gex.empty else float(summary.broker_spot_est) * 0.85
-    x_max = float(strike_gex["strike"].max()) if not strike_gex.empty else float(summary.broker_spot_est) * 1.15
+    x_min = float(strike_gex["reference_level"].min()) if not strike_gex.empty else float(summary.broker_spot_est) * 0.85
+    x_max = float(strike_gex["reference_level"].max()) if not strike_gex.empty else float(summary.broker_spot_est) * 1.15
     x_span = max(x_max - x_min, 1.0)
     proximity_threshold = x_span * 0.035
 
@@ -1076,11 +1076,16 @@ with tab_3d:
     ladder_rows_count = st.slider("Nearby Strikes to Display", min_value=10, max_value=36, value=18, step=2)
     render_3d_strike_ladder(strike_gex, summary, use_swing_gex=use_swing_gex, max_rows=ladder_rows_count)
 
-    st.markdown("#### 🎯 Send a Strike Level to Paper Trade Form")
+    st.markdown("#### 🎯 Select a Mapped Reference Level")
+    if selected_symbol == "XAUUSD":
+        st.info(
+            "These are GC futures-equivalent levels. Automatic paper-journal shortcuts are disabled "
+            "for Gold because the journal expects broker XAUUSD prices."
+        )
     nearby_df = strike_gex.copy()
     nearby_df["dist_pct"] = ((nearby_df["reference_level"] - summary.broker_spot_est) / summary.broker_spot_est) * 100.0
     nearby_df = nearby_df.reindex(nearby_df["dist_pct"].abs().sort_values().index).head(ladder_rows_count)
-    nearby_df = nearby_df.sort_values("broker_level", ascending=False).reset_index(drop=True)
+    nearby_df = nearby_df.sort_values("reference_level", ascending=False).reset_index(drop=True)
 
     gex_col = "swing_gex" if (use_swing_gex and "swing_gex" in nearby_df.columns) else "net_gex"
     level_options: list[tuple[str, float]] = []
@@ -1105,7 +1110,7 @@ with tab_3d:
 
         tag_suffix = f" [{' | '.join(tags)}]" if tags else ""
         label = (
-            f"{selected_symbol} {lvl:,.2f} ({summary.proxy_symbol} {p_strike:g}) · "
+            f"{summary.reference_symbol} {lvl:,.2f} ({summary.proxy_symbol} {p_strike:g}) · "
             f"{dist:+.2f}% · GEX {gex_m:+.2f}M · ΔOI {d_net:+,}{tag_suffix}"
         )
         level_options.append((label, lvl))
@@ -1117,21 +1122,21 @@ with tab_3d:
     chosen_label = sel_col.selectbox("Select Mapped Strike Level", options=opt_labels, key="ladder_strike_picker")
     chosen_price = float(opt_map[chosen_label])
 
-    if entry_btn_col.button("🎯 Use Strike as Entry", use_container_width=True):
+    if entry_btn_col.button("🎯 Use as Entry", use_container_width=True, disabled=(selected_symbol == "XAUUSD")):
         st.session_state["journal_entry_px"] = chosen_price
         st.session_state["last_selected_strike_msg"] = (
             f"Set **Entry Broker Price** to **{chosen_price:,.2f}** — open the **📓 Paper Journal** tab to log the trade."
         )
         st.rerun()
 
-    if tgt_btn_col.button("🏁 Use as Target", use_container_width=True):
+    if tgt_btn_col.button("🏁 Use as Target", use_container_width=True, disabled=(selected_symbol == "XAUUSD")):
         st.session_state["journal_target_px"] = chosen_price
         st.session_state["last_selected_strike_msg"] = (
             f"Set **Target Broker Price** to **{chosen_price:,.2f}** — open the **📓 Paper Journal** tab to log the trade."
         )
         st.rerun()
 
-    if auto_btn_col.button("⚡ Auto Stop & Target", use_container_width=True):
+    if auto_btn_col.button("⚡ Auto Stop & Target", use_container_width=True, disabled=(selected_symbol == "XAUUSD")):
         inferred_dir = st.session_state.get(f"form_direction_{selected_symbol}") or (
             "LONG" if chosen_price <= summary.broker_spot_est else "SHORT"
         )
@@ -1179,8 +1184,8 @@ with tab_oi:
     fig_oi.add_vline(x=summary.broker_spot_est, line_dash="solid", line_color="#22d3ee", annotation_text=summary.reference_symbol)
     apply_sleek_plotly_layout(
         fig_oi,
-        title=f"{selected_symbol} Call vs. Put Open Interest Walls",
-        x_title=f"{selected_symbol} Chart Level",
+        title=f"{summary.reference_symbol} · GLD-derived Call vs. Put Open Interest Walls",
+        x_title=f"{summary.reference_symbol} Reference Level",
         y_title="Open Interest (Contracts)",
         height=460,
     )
@@ -1189,7 +1194,7 @@ with tab_oi:
     st.subheader("Top Strikes by Total Open Interest & ΔOI")
     top_table = (
         strike_gex.sort_values("total_oi", ascending=False)
-        .head(12)[["broker_level", "strike", "call_oi", "put_oi", "total_oi", "net_delta_oi", "swing_gex"]]
+        .head(12)[["reference_level", "strike", "call_oi", "put_oi", "total_oi", "net_delta_oi", "swing_gex"]]
         .assign(swing_gex_m=lambda d: (d["swing_gex"] / 1e6).round(2))
         .drop(columns=["swing_gex"])
     )
@@ -1197,6 +1202,11 @@ with tab_oi:
 
 with tab_bt:
     st.subheader(f"Historical Multi-Day Wall Reaction Check ({summary.proxy_symbol} 2Y Daily)")
+    if selected_symbol == "XAUUSD":
+        st.caption(
+            f"Historical touches are evaluated on {summary.proxy_symbol} price history; "
+            f"the displayed wall equivalents are in {summary.reference_symbol} futures price units."
+        )
     c1, c2 = st.columns(2)
     horizon = c1.selectbox("Forward Swing Horizon (Trading Days)", [3, 5, 10], index=1)
     band = c2.slider("Wall Touch Zone Band (%)", 0.5, 3.0, 1.5, 0.25)
@@ -1218,14 +1228,14 @@ with tab_bt:
 
     bcol1, bcol2 = st.columns(2)
     with bcol1:
-        st.markdown(f"**Put Wall Bounce (`{summary.put_wall_broker:,.2f}`)**")
+        st.markdown(f"**Put Wall Bounce · {summary.reference_symbol} (`{summary.put_wall_broker:,.2f}`)**")
         if put_bt:
             st.json(put_bt)
         else:
             st.info("No historical touches in lookback window.")
 
     with bcol2:
-        st.markdown(f"**Call Wall Fade (`{summary.call_wall_broker:,.2f}`)**")
+        st.markdown(f"**Call Wall Fade · {summary.reference_symbol} (`{summary.call_wall_broker:,.2f}`)**")
         if call_bt:
             st.json(call_bt)
         else:
@@ -1280,130 +1290,141 @@ with tab_alerts:
                 st.warning("Set DISCORD_WEBHOOK_URL environment variable first.")
 
 with tab_journal:
-    st.subheader(f"Log Multi-Day Paper Swing Setup ({selected_symbol})")
-    st.caption(
-        f"Reference Levels — Spot: `{summary.broker_spot_est:,.2f}` | "
-        f"Put Wall: `{summary.put_wall_broker:,.2f}` | Call Wall: `{summary.call_wall_broker:,.2f}` | "
-        f"Regime: `{summary.regime}` | Call Wall Tag: `{call_wall_tag}`"
-    )
-
-    default_entry = (
-        float(st.session_state["journal_entry_px"])
-        if st.session_state["journal_entry_px"] is not None
-        else float(summary.broker_spot_est)
-    )
-    default_stop = (
-        float(st.session_state["journal_stop_px"])
-        if st.session_state["journal_stop_px"] is not None
-        else float(summary.put_wall_broker)
-    )
-    default_target = (
-        float(st.session_state["journal_target_px"])
-        if st.session_state["journal_target_px"] is not None
-        else float(summary.call_wall_broker)
-    )
-
-    with st.form("paper_trade_form", clear_on_submit=True):
-        f1, f2, f3 = st.columns(3)
-        direction = f1.selectbox("Direction", ["LONG", "SHORT"], key=f"form_direction_{selected_symbol}")
-        entry_px = f2.number_input(
-            "Entry Broker Price",
-            min_value=0.01,
-            value=default_entry,
-            step=0.5,
-            key=f"form_entry_px_{selected_symbol}",
+    if selected_symbol == "XAUUSD":
+        st.warning(
+            "Gold levels are displayed in GC futures-equivalent price units, while this paper journal "
+            "stores broker XAUUSD entries, stops and targets. The journal is disabled for Gold in "
+            "futures-native mode to prevent mixing price units. Manually convert levels before using "
+            "your broker platform; use the journal for NAS100 until a separate explicit conversion workflow is built."
         )
-        stop_px = f3.number_input(
-            "Stop Loss Broker Price",
-            min_value=0.01,
-            value=default_stop
-            if st.session_state["journal_stop_px"] is not None
-            else float(summary.put_wall_broker if direction == "LONG" else summary.call_wall_broker),
-            step=0.5,
-            key=f"form_stop_px_{selected_symbol}",
+        st.caption(
+            f"GC reference: {summary.broker_spot_est:,.2f} · contract: {summary.reference_symbol} · "
+            f"GLD proxy: {summary.proxy_spot:,.2f} · ratio: {summary.conversion_ratio:.6f}"
         )
-
-        f4, f5, f6 = st.columns(3)
-        target_px = f4.number_input(
-            "Target Broker Price",
-            min_value=0.01,
-            value=default_target
-            if st.session_state["journal_target_px"] is not None
-            else float(summary.call_wall_broker if direction == "LONG" else summary.put_wall_broker),
-            step=0.5,
-            key=f"form_target_px_{selected_symbol}",
-        )
-        acct_bal = f5.number_input("Paper Account Balance ($)", min_value=100.0, value=10000.0, step=500.0)
-        risk_pct = f6.slider("Risk per Trade (%)", min_value=0.25, max_value=3.00, value=1.00, step=0.25)
-
-        notes = st.text_input("Setup Notes (e.g., Put wall bounce + H4 confirmation)")
-        submitted = st.form_submit_button("➕ Log Paper Swing Trade", use_container_width=True)
-
-        if submitted:
-            units_preview, risk_preview = calculate_risk_position_size(acct_bal, risk_pct, entry_px, stop_px)
-            if units_preview <= 0:
-                st.error("Stop loss must differ from entry price so risk per unit is greater than zero.")
-            elif direction == "LONG" and (stop_px >= entry_px or target_px <= entry_px):
-                st.error("For a LONG trade, stop must be below entry and target must be above entry.")
-            elif direction == "SHORT" and (stop_px <= entry_px or target_px >= entry_px):
-                st.error("For a SHORT trade, stop must be above entry and target must be below entry.")
-            else:
-                created = open_paper_trade(
-                    summary=summary,
-                    direction=direction,
-                    entry_broker_price=entry_px,
-                    stop_broker_price=stop_px,
-                    target_broker_price=target_px,
-                    account_balance_usd=acct_bal,
-                    risk_per_trade_pct=risk_pct,
-                    notes=notes,
-                )
-                st.success(
-                    f"Logged **{created.trade_id}** ({created.direction} {created.target_symbol}) — "
-                    f"Risk: **${risk_preview:,.2f}** | Size: **{units_preview:,.4f} units**"
-                )
-
-    st.divider()
-    st.subheader("Paper Trade Journal & Live Proxy MTM")
-    journal_df = evaluate_open_trades_against_proxy()
-
-    if journal_df.empty:
-        st.info("No paper trades logged yet. Use the form above to record your first multi-day swing setup.")
     else:
-        display_cols = [
-            "trade_id",
-            "snapshot_date",
-            "target_symbol",
-            "direction",
-            "status",
-            "entry_broker_price",
-            "stop_broker_price",
-            "target_broker_price",
-            "position_units",
-            "risk_amount_usd",
-            "est_mtm_r",
-            "realized_r",
-            "regime_at_entry",
-            "notes",
-        ]
-        existing_cols = [c for c in display_cols if c in journal_df.columns]
-        st.dataframe(journal_df[existing_cols], use_container_width=True, hide_index=True)
-
-        open_trades = journal_df[journal_df["status"] == "OPEN"]
-        if not open_trades.empty:
-            st.markdown("**Close an Open Paper Trade**")
-            c_id, c_px, c_btn = st.columns([2, 2, 1])
-            selected_trade_id = c_id.selectbox("Open Trade ID", options=list(open_trades["trade_id"]))
-            matched_row = open_trades[open_trades["trade_id"] == selected_trade_id].iloc[0]
-            exit_px_input = c_px.number_input(
-                "Exit Broker Price",
+        st.subheader(f"Log Multi-Day Paper Swing Setup ({selected_symbol})")
+        st.caption(
+            f"Reference Levels — Spot: `{summary.broker_spot_est:,.2f}` | "
+            f"Put Wall: `{summary.put_wall_broker:,.2f}` | Call Wall: `{summary.call_wall_broker:,.2f}` | "
+            f"Regime: `{summary.regime}` | Call Wall Tag: `{call_wall_tag}`"
+        )
+    
+        default_entry = (
+            float(st.session_state["journal_entry_px"])
+            if st.session_state["journal_entry_px"] is not None
+            else float(summary.broker_spot_est)
+        )
+        default_stop = (
+            float(st.session_state["journal_stop_px"])
+            if st.session_state["journal_stop_px"] is not None
+            else float(summary.put_wall_broker)
+        )
+        default_target = (
+            float(st.session_state["journal_target_px"])
+            if st.session_state["journal_target_px"] is not None
+            else float(summary.call_wall_broker)
+        )
+    
+        with st.form("paper_trade_form", clear_on_submit=True):
+            f1, f2, f3 = st.columns(3)
+            direction = f1.selectbox("Direction", ["LONG", "SHORT"], key=f"form_direction_{selected_symbol}")
+            entry_px = f2.number_input(
+                "Entry Broker Price",
                 min_value=0.01,
-                value=float(matched_row["entry_broker_price"]),
+                value=default_entry,
                 step=0.5,
-                key="close_trade_exit_px",
+                key=f"form_entry_px_{selected_symbol}",
             )
-            if c_btn.button("Close Trade", use_container_width=True):
-                if close_paper_trade(selected_trade_id, exit_px_input):
-                    st.success(f"Closed {selected_trade_id} at {exit_px_input:,.2f}.")
-                    st.rerun()
-
+            stop_px = f3.number_input(
+                "Stop Loss Broker Price",
+                min_value=0.01,
+                value=default_stop
+                if st.session_state["journal_stop_px"] is not None
+                else float(summary.put_wall_broker if direction == "LONG" else summary.call_wall_broker),
+                step=0.5,
+                key=f"form_stop_px_{selected_symbol}",
+            )
+    
+            f4, f5, f6 = st.columns(3)
+            target_px = f4.number_input(
+                "Target Broker Price",
+                min_value=0.01,
+                value=default_target
+                if st.session_state["journal_target_px"] is not None
+                else float(summary.call_wall_broker if direction == "LONG" else summary.put_wall_broker),
+                step=0.5,
+                key=f"form_target_px_{selected_symbol}",
+            )
+            acct_bal = f5.number_input("Paper Account Balance ($)", min_value=100.0, value=10000.0, step=500.0)
+            risk_pct = f6.slider("Risk per Trade (%)", min_value=0.25, max_value=3.00, value=1.00, step=0.25)
+    
+            notes = st.text_input("Setup Notes (e.g., Put wall bounce + H4 confirmation)")
+            submitted = st.form_submit_button("➕ Log Paper Swing Trade", use_container_width=True)
+    
+            if submitted:
+                units_preview, risk_preview = calculate_risk_position_size(acct_bal, risk_pct, entry_px, stop_px)
+                if units_preview <= 0:
+                    st.error("Stop loss must differ from entry price so risk per unit is greater than zero.")
+                elif direction == "LONG" and (stop_px >= entry_px or target_px <= entry_px):
+                    st.error("For a LONG trade, stop must be below entry and target must be above entry.")
+                elif direction == "SHORT" and (stop_px <= entry_px or target_px >= entry_px):
+                    st.error("For a SHORT trade, stop must be above entry and target must be below entry.")
+                else:
+                    created = open_paper_trade(
+                        summary=summary,
+                        direction=direction,
+                        entry_broker_price=entry_px,
+                        stop_broker_price=stop_px,
+                        target_broker_price=target_px,
+                        account_balance_usd=acct_bal,
+                        risk_per_trade_pct=risk_pct,
+                        notes=notes,
+                    )
+                    st.success(
+                        f"Logged **{created.trade_id}** ({created.direction} {created.target_symbol}) — "
+                        f"Risk: **${risk_preview:,.2f}** | Size: **{units_preview:,.4f} units**"
+                    )
+    
+        st.divider()
+        st.subheader("Paper Trade Journal & Live Proxy MTM")
+        journal_df = evaluate_open_trades_against_proxy()
+    
+        if journal_df.empty:
+            st.info("No paper trades logged yet. Use the form above to record your first multi-day swing setup.")
+        else:
+            display_cols = [
+                "trade_id",
+                "snapshot_date",
+                "target_symbol",
+                "direction",
+                "status",
+                "entry_broker_price",
+                "stop_broker_price",
+                "target_broker_price",
+                "position_units",
+                "risk_amount_usd",
+                "est_mtm_r",
+                "realized_r",
+                "regime_at_entry",
+                "notes",
+            ]
+            existing_cols = [c for c in display_cols if c in journal_df.columns]
+            st.dataframe(journal_df[existing_cols], use_container_width=True, hide_index=True)
+    
+            open_trades = journal_df[journal_df["status"] == "OPEN"]
+            if not open_trades.empty:
+                st.markdown("**Close an Open Paper Trade**")
+                c_id, c_px, c_btn = st.columns([2, 2, 1])
+                selected_trade_id = c_id.selectbox("Open Trade ID", options=list(open_trades["trade_id"]))
+                matched_row = open_trades[open_trades["trade_id"] == selected_trade_id].iloc[0]
+                exit_px_input = c_px.number_input(
+                    "Exit Broker Price",
+                    min_value=0.01,
+                    value=float(matched_row["entry_broker_price"]),
+                    step=0.5,
+                    key="close_trade_exit_px",
+                )
+                if c_btn.button("Close Trade", use_container_width=True):
+                    if close_paper_trade(selected_trade_id, exit_px_input):
+                        st.success(f"Closed {selected_trade_id} at {exit_px_input:,.2f}.")
+                        st.rerun()
