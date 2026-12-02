@@ -397,6 +397,17 @@ def save_contracts_to_storage(
             )
             """
         )
+        # Older Parquet snapshots used "expiry". Keep that column for
+        # compatibility, and add/backfill the current canonical "expiration".
+        existing_raw_columns = {
+            row[0] for row in con.execute("DESCRIBE raw_option_chains").fetchall()
+        }
+        if "expiry" in existing_raw_columns and "expiration" not in existing_raw_columns:
+            con.execute("ALTER TABLE raw_option_chains ADD COLUMN expiration VARCHAR")
+            con.execute(
+                "UPDATE raw_option_chains SET expiration = CAST(expiry AS VARCHAR)"
+            )
+
         for column, sql_type in METADATA_COLUMNS.items():
             con.execute(f"ALTER TABLE raw_option_chains ADD COLUMN IF NOT EXISTS {column} {sql_type}")
 
@@ -431,6 +442,9 @@ def save_contracts_to_storage(
         if "target_symbol" in raw_columns:
             insert_columns.append("target_symbol")
             select_exprs.append("symbol AS target_symbol")
+        if "expiry" in raw_columns:
+            insert_columns.append("expiry")
+            select_exprs.append("expiration AS expiry")
         if "openInterest" in raw_columns:
             insert_columns.append("openInterest")
             select_exprs.append("open_interest AS openInterest")
