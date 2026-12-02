@@ -85,6 +85,11 @@ def open_paper_trade(
     csv_path: Path = JOURNAL_CSV_PATH,
 ) -> PaperTradeEntry:
     """Records a new paper swing trade linked to the active options-flow regime."""
+    if summary.target_symbol == "XAUUSD":
+        raise ValueError(
+            "Gold paper journaling is disabled in futures-native mode. The current levels are GC futures "
+            "equivalents, not broker XAUUSD prices; convert them manually and use a dedicated broker-price journal."
+        )
     direction_norm = direction.upper().strip()
     if direction_norm not in {"LONG", "SHORT"}:
         raise ValueError("direction must be 'LONG' or 'SHORT'")
