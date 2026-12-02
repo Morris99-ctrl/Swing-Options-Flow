@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
-from config.settings import MANUAL_GC_XAU_BASIS, SWING_INSTRUMENTS
+from config.settings import SWING_INSTRUMENTS
 from enrich.greeks_and_gex import run_enrichment_for_latest_snapshot
 from enrich.proxy_mapper import fetch_live_calibration
 
@@ -28,14 +28,16 @@ class SwingLevelSummary:
     gamma_flip_broker: float | None
     top_gex_magnet_proxy: float
     top_gex_magnet_broker: float
+    # "broker" fields above are retained for storage/backward compatibility.
+    # For XAUUSD they now hold GC futures-equivalent values, never XAUUSD spot.
+    reference_symbol: str = ""
+    reference_asof_utc: str | None = None
+    proxy_asof_utc: str | None = None
+    reference_age_minutes: float | None = None
+    proxy_age_minutes: float | None = None
     calibration_method: str = ""
     futures_symbol: str | None = None
     futures_price: float | None = None
-    futures_asof_utc: str | None = None
-    futures_age_minutes: float | None = None
-    manual_gc_xau_basis: float | None = None
-    manual_basis_asof_utc: str | None = None
-    manual_basis_age_minutes: float | None = None
     calibrated_at_utc: str | None = None
 
 
@@ -67,8 +69,6 @@ def compute_swing_levels(
     strike_gex: pd.DataFrame,
     target_symbol: str,
     broker_spot_override: float | None = None,
-    fallback_gold_basis: float | None = None,
-    fallback_gold_basis_asof_utc: str | None = None,
 ) -> SwingLevelSummary:
     cfg = SWING_INSTRUMENTS[target_symbol]
     cal = fetch_live_calibration(
@@ -76,8 +76,6 @@ def compute_swing_levels(
         proxy_symbol=cfg.primary_proxy,
         broker_spot_override=broker_spot_override,
         futures_symbol=cfg.futures_proxy,
-        fallback_gold_basis=fallback_gold_basis,
-        fallback_gold_basis_asof_utc=fallback_gold_basis_asof_utc,
     )
 
     spot = float(strike_gex["spot_price"].iloc[0])
@@ -111,7 +109,7 @@ def compute_swing_levels(
         proxy_symbol=cfg.primary_proxy,
         snapshot_date=pd.to_datetime(strike_gex["snapshot_date"].iloc[0]).strftime("%Y-%m-%d"),
         proxy_spot=round(spot, 2),
-        broker_spot_est=cal.broker_spot,
+        broker_spot_est=cal.reference_price,
         conversion_ratio=round(cal.ratio, 4),
         total_net_gex_m=round(total_net_gex / 1e6, 2),
         regime=regime,
@@ -125,15 +123,15 @@ def compute_swing_levels(
             float(cal.proxy_strike_to_broker(gamma_flip_proxy)) if gamma_flip_proxy is not None else None
         ),
         top_gex_magnet_proxy=magnet_proxy,
-        top_gex_magnet_broker=float(cal.proxy_strike_to_broker(magnet_proxy)),
+        top_gex_magnet_broker=float(cal.proxy_strike_to_reference(magnet_proxy)),
+        reference_symbol=cal.reference_symbol,
+        reference_asof_utc=cal.reference_asof_utc,
+        proxy_asof_utc=cal.proxy_asof_utc,
+        reference_age_minutes=cal.reference_age_minutes,
+        proxy_age_minutes=cal.proxy_age_minutes,
         calibration_method=cal.calibration_method,
-        futures_symbol=cal.futures_symbol,
-        futures_price=cal.futures_price,
-        futures_asof_utc=cal.futures_asof_utc,
-        futures_age_minutes=cal.futures_age_minutes,
-        manual_gc_xau_basis=cal.manual_basis,
-        manual_basis_asof_utc=cal.manual_basis_asof_utc,
-        manual_basis_age_minutes=cal.manual_basis_age_minutes,
+        futures_symbol=cfg.futures_proxy if target_symbol == "XAUUSD" else None,
+        futures_price=cal.reference_price if target_symbol == "XAUUSD" else None,
         calibrated_at_utc=cal.calibrated_at_utc,
     )
 
@@ -169,13 +167,7 @@ def classify_call_wall_action(
 if __name__ == "__main__":
     profiles = run_enrichment_for_latest_snapshot()
     for sym, gex_df in profiles.items():
-        from config.settings import MANUAL_GC_XAU_BASIS_ASOF_UTC
-        summary = compute_swing_levels(
-            gex_df,
-            sym,
-            fallback_gold_basis=MANUAL_GC_XAU_BASIS,
-            fallback_gold_basis_asof_utc=MANUAL_GC_XAU_BASIS_ASOF_UTC,
-        )
+        summary = compute_swing_levels(gex_df, sym)
         print(f"\n=== {summary.target_symbol} ({summary.proxy_symbol}) | Snap: {summary.snapshot_date} ===")
         for k, v in asdict(summary).items():
             print(f"  {k}: {v}")
