@@ -15,11 +15,18 @@ class InstrumentConfig(BaseModel):
     strike_range_pct: float = 0.12  # +/- 12% around spot
 
 
+# Explicit COMEX Gold contract used to map GLD option strikes into futures price space.
+# Update this setting when the active/liquid GC contract rolls. Avoid an ambiguous
+# continuous ticker for analytical level mapping.
+GOLD_FUTURES_SYMBOL = os.getenv("PULSEFLOW_GC_FUTURES_SYMBOL", "GCG27.CMX").strip()
+if not GOLD_FUTURES_SYMBOL:
+    raise ValueError("PULSEFLOW_GC_FUTURES_SYMBOL must name an explicit COMEX Gold contract.")
+
 SWING_INSTRUMENTS: dict[str, InstrumentConfig] = {
     "XAUUSD": InstrumentConfig(
         target_symbol="XAUUSD",
         primary_proxy="GLD",
-        futures_proxy="GC=F",
+        futures_proxy=GOLD_FUTURES_SYMBOL,
         min_dte=3,
         max_dte=60,
         strike_range_pct=0.10,
@@ -47,20 +54,10 @@ MAX_UNDERLYING_AGE_HOURS: float = 96.0
 MAX_CHAIN_AGE_HOURS: float = 96.0
 MAX_FUTURE_TIMESTAMP_SKEW_MINUTES: float = 5.0
 
-# Live XAUUSD calibration is intentionally stricter than historical snapshot freshness.
-# Yahoo intraday timestamps label bar starts, so calibration uses only completed 5-minute
-# bars and records their calculated bar-end timestamp.
-MAX_FUTURES_CALIBRATION_BAR_AGE_MINUTES: float = 5.0
-MAX_GC_XAU_BASIS_AGE_MINUTES: float = 30.0
-MAX_GC_XAU_BASIS_FUTURES_SKEW_MINUTES: float = 5.0
-
-# Manual COMEX GC minus broker XAUUSD basis. Both the value and its observation
-# timestamp are required; the timestamp must be timezone-aware UTC (ISO-8601 with Z).
-_raw_gc_xau_basis = os.getenv("PULSEFLOW_GC_XAU_BASIS")
-MANUAL_GC_XAU_BASIS: float | None = (
-    float(_raw_gc_xau_basis) if _raw_gc_xau_basis not in (None, "") else None
-)
-_raw_gc_xau_basis_asof = os.getenv("PULSEFLOW_GC_XAU_BASIS_ASOF_UTC")
-MANUAL_GC_XAU_BASIS_ASOF_UTC: str | None = (
-    _raw_gc_xau_basis_asof.strip() if _raw_gc_xau_basis_asof and _raw_gc_xau_basis_asof.strip() else None
-)
+# Futures-native gold reference policy. Yahoo/CME quotes may be delayed; allow a
+# completed 5-minute bar up to 20 minutes old (10-minute provider delay plus bar cadence).
+# Both GC and GLD must share a near-identical bar-end timestamp before a ratio is used.
+GOLD_REFERENCE_INTERVAL: str = "5m"
+GOLD_REFERENCE_BAR_MINUTES: int = 5
+MAX_GOLD_REFERENCE_BAR_AGE_MINUTES: float = 20.0
+MAX_GOLD_REFERENCE_PAIR_SKEW_MINUTES: float = 5.0
