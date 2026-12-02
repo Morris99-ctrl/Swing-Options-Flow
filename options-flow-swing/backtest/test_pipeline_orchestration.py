@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 
 import pandas as pd
 import pytest
@@ -168,6 +169,7 @@ def test_pipeline_reconciles_mixed_alert_status_by_instrument(
     monkeypatch.setattr(pipeline, "run_swing_regime_backtest", lambda *args, **kwargs: None)
     monkeypatch.setattr(pipeline, "evaluate_historical_wall_reactions", lambda *args, **kwargs: None)
 
+    caplog.set_level(logging.INFO, logger="swing_pipeline")
     assert pipeline.run_eod_pipeline() is True
     assert (
         "Alert batch status: triggered=[NAS100:1[ACTIONABLE=1]]; "
