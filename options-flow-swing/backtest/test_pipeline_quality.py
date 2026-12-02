@@ -312,7 +312,7 @@ def test_save_contracts_creates_option_contracts_table(tmp_path: Path, monkeypat
                 "implied_volatility": 0.24,
                 "bid": 2.0,
                 "ask": 2.2,
-                "underlying_asof_utc": now - pd.Timedelta(hours=1),
+                "underlying_asof_utc": now - timedelta(hours=1),
                 "chain_fetched_at_utc": now,
             }
         ]
@@ -403,7 +403,7 @@ def test_save_contracts_migrates_legacy_parquet_view_and_preserves_history(
                 "implied_volatility": 0.24,
                 "bid": 2.0,
                 "ask": 2.2,
-                "underlying_asof_utc": now - pd.Timedelta(hours=1),
+                "underlying_asof_utc": now - timedelta(hours=1),
                 "chain_fetched_at_utc": now,
             }
         ]
@@ -815,6 +815,7 @@ def test_gold_basis_helper_never_infers_spot_from_gld_multiplier(monkeypatch: py
     assert calibrated.gld_to_xau_ratio == pytest.approx(round(1987.5 / 180.0, 4))
 
 
+@pytest.mark.filterwarnings("error:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning")
 def test_xau_proxy_calibration_maps_gld_options_to_explicit_gc_contract(monkeypatch: pytest.MonkeyPatch):
     import enrich.proxy_mapper as proxy_mod
 
@@ -1008,13 +1009,13 @@ def test_current_enrichment_refuses_prior_snapshot_when_latest_oi_is_zero(
     now = pd.Timestamp.now(tz="UTC")
     prior = _sample_raw_chain_df(oi_call=500, oi_put=900, spot=332.75)
     prior["snapshot_date"] = "2026-11-30"
-    prior["underlying_asof_utc"] = now - pd.Timedelta(hours=2)
-    prior["chain_fetched_at_utc"] = now - pd.Timedelta(hours=1)
+    prior["underlying_asof_utc"] = now - timedelta(hours=2)
+    prior["chain_fetched_at_utc"] = now - timedelta(hours=1)
     latest_zero = prior.copy()
     latest_zero["snapshot_date"] = "2026-12-01"
     latest_zero["openInterest"] = 0
-    latest_zero["underlying_asof_utc"] = now - pd.Timedelta(minutes=30)
-    latest_zero["chain_fetched_at_utc"] = now - pd.Timedelta(minutes=10)
+    latest_zero["underlying_asof_utc"] = now - timedelta(minutes=30)
+    latest_zero["chain_fetched_at_utc"] = now - timedelta(minutes=10)
 
     monkeypatch.setattr(
         gex_mod,
