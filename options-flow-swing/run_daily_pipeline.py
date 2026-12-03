@@ -179,19 +179,25 @@ def run_eod_pipeline(dispatch_webhooks: bool = False) -> bool:
 
     for symbol, (summary, alerts, brief) in prepared.items():
         log.info(
-            "[%s] Calibration audit: method=%s reference_symbol=%s reference_price=%.2f "
-            "proxy_spot=%.2f ratio=%.6f reference_asof_utc=%s reference_age_minutes=%s "
-            "proxy_asof_utc=%s proxy_age_minutes=%s calibrated_at_utc=%s",
+            "[%s] Calibration audit: method=%s reference_symbol=%s reference_source_symbol=%s "
+            "reference_interval=%s reference_price=%.2f proxy_interval=%s proxy_spot=%.2f "
+            "ratio=%.6f reference_asof_utc=%s reference_age_minutes=%s "
+            "proxy_asof_utc=%s proxy_age_minutes=%s source_pair_skew_minutes=%s "
+            "calibrated_at_utc=%s",
             symbol,
             summary.calibration_method,
             summary.reference_symbol,
+            summary.reference_source_symbol,
+            summary.reference_interval,
             summary.broker_spot_est,
+            summary.proxy_interval,
             summary.proxy_spot,
             summary.conversion_ratio,
             summary.reference_asof_utc,
             summary.reference_age_minutes,
             summary.proxy_asof_utc,
             summary.proxy_age_minutes,
+            summary.source_pair_skew_minutes,
             summary.calibrated_at_utc,
         )
         log.info("\n%s", brief)
