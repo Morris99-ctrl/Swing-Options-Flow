@@ -1239,7 +1239,7 @@ def test_nas100_source_metadata_flows_into_swing_summary_and_daily_history(
     monkeypatch.setattr(
         levels_mod,
         "SWING_INSTRUMENTS",
-        {"NAS100": SimpleNamespace(primary_proxy="QQQ")},
+        {"NAS100": SimpleNamespace(primary_proxy="QQQ", futures_proxy=None)},
     )
     monkeypatch.setattr(levels_mod, "fetch_live_calibration", lambda **_: calibration)
 
