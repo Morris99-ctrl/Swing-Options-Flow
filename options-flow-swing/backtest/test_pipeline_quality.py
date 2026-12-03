@@ -714,6 +714,153 @@ def test_fetch_proxy_chain_enforces_dte_and_strike_filters(monkeypatch: pytest.M
     assert result["quote_is_valid"].all()
 
 
+@pytest.mark.parametrize(
+    ("oi_columns", "expected_fragments"),
+    [
+        (
+            {"openInterest": [0, 0]},
+            [
+                "field=openInterest",
+                "field_present=yes",
+                "contracts=2",
+                "positive=0",
+                "zero=2",
+                "missing=0",
+                "invalid=0",
+                "total=0.00",
+            ],
+        ),
+        (
+            {"openInterest": [None, None]},
+            [
+                "field=openInterest",
+                "field_present=yes",
+                "contracts=2",
+                "positive=0",
+                "zero=0",
+                "missing=2",
+                "invalid=0",
+                "total=0.00",
+            ],
+        ),
+        (
+            {"open_interest": [125, None, "not-reported"]},
+            [
+                "field=open_interest",
+                "contracts=3",
+                "positive=1",
+                "zero=0",
+                "missing=1",
+                "invalid=1",
+                "total=125.00",
+            ],
+        ),
+        (
+            {},
+            [
+                "field=ABSENT",
+                "field_present=no",
+                "contracts=2",
+                "positive=0",
+                "zero=0",
+                "missing=2",
+                "invalid=0",
+                "total=0.00",
+            ],
+        ),
+    ],
+)
+def test_open_interest_diagnostics_distinguish_zero_missing_invalid_and_absent_fields(
+    oi_columns: dict[str, list],
+    expected_fragments: list[str],
+):
+    import ingest.chain_fetcher as chain_mod
+
+    row_count = len(next(iter(oi_columns.values()))) if oi_columns else 2
+    frame = pd.DataFrame({"strike": [100.0] * row_count, **oi_columns})
+    now = datetime(2026, 12, 3, 7, 49, tzinfo=timezone.utc)
+
+    diagnostics = chain_mod._format_open_interest_diagnostics(frame, now_utc=now)
+
+    for fragment in expected_fragments:
+        assert fragment in diagnostics
+    assert "us_equity_clock_hint=PRE_MARKET_CLOCK" in diagnostics
+    assert "new_york_time=2026-12-03T02:49-05:00" in diagnostics
+    assert "holiday_calendar=not_checked" in diagnostics
+
+
+def test_fetch_proxy_chain_zero_oi_rejection_includes_provider_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+    import ingest.chain_fetcher as chain_mod
+
+    today = datetime.now(timezone.utc).date()
+    now = datetime.now(timezone.utc)
+    expiry = (today + timedelta(days=14)).isoformat()
+
+    class ZeroOITicker:
+        fast_info = {"last_price": 100.0, "last_trade_time": now.timestamp()}
+        options = [expiry]
+
+        def history(self, **kwargs):
+            return pd.DataFrame()
+
+        def option_chain(self, requested_expiry):
+            assert requested_expiry == expiry
+            rows = [
+                {
+                    "contractSymbol": f"TEST-{requested_expiry}-{option_type}",
+                    "strike": 100.0,
+                    "lastTradeDate": now,
+                    "lastPrice": 2.0,
+                    "bid": 1.9,
+                    "ask": 2.1,
+                    "volume": 100,
+                    "openInterest": 0,
+                    "impliedVolatility": 0.25,
+                    "currency": "USD",
+                }
+            ]
+            return SimpleNamespace(
+                calls=pd.DataFrame(rows),
+                puts=pd.DataFrame(rows),
+            )
+
+    monkeypatch.setattr(chain_mod.yf, "Ticker", lambda symbol: ZeroOITicker())
+    monkeypatch.setattr(
+        chain_mod,
+        "SWING_INSTRUMENTS",
+        {
+            "TEST": {
+                "primary_proxy": "TEST",
+                "min_dte": 5,
+                "max_dte": 30,
+                "strike_range_pct": 0.10,
+            }
+        },
+    )
+
+    with pytest.raises(DataQualityError, match="zero total open interest") as exc_info:
+        chain_mod.fetch_proxy_chain(
+            proxy_symbol="TEST",
+            target_symbol="TEST",
+            snapshot_date=today.isoformat(),
+        )
+
+    message = str(exc_info.value)
+    assert "open_interest_diagnostics=[" in message
+    assert "field=openInterest" in message
+    assert "field_present=yes" in message
+    assert "contracts=2" in message
+    assert "positive=0" in message
+    assert "zero=2" in message
+    assert "missing=0" in message
+    assert "total=0.00" in message
+    assert "us_equity_clock_hint=" in message
+    assert "holiday_calendar=not_checked" in message
+
+
 def test_enrichment_refuses_synthetic_spot_iv_and_tenor_inputs():
     from enrich.greeks_and_gex import enrich_chain_df
 
