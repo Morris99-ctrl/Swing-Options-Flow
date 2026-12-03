@@ -39,6 +39,10 @@ class SwingLevelSummary:
     futures_symbol: str | None = None
     futures_price: float | None = None
     calibrated_at_utc: str | None = None
+    reference_source_symbol: str | None = None
+    reference_interval: str | None = None
+    proxy_interval: str | None = None
+    source_pair_skew_minutes: float | None = None
 
 
 def _estimate_gamma_flip(strike_gex: pd.DataFrame, spot: float) -> float | None:
@@ -133,6 +137,10 @@ def compute_swing_levels(
         futures_symbol=cfg.futures_proxy if target_symbol == "XAUUSD" else None,
         futures_price=cal.reference_price if target_symbol == "XAUUSD" else None,
         calibrated_at_utc=cal.calibrated_at_utc,
+        reference_source_symbol=cal.reference_source_symbol,
+        reference_interval=cal.reference_interval,
+        proxy_interval=cal.proxy_interval,
+        source_pair_skew_minutes=cal.source_pair_skew_minutes,
     )
 
 def classify_call_wall_action(
