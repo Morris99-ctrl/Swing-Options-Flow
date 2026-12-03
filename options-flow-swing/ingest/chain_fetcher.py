@@ -423,6 +423,13 @@ def fetch_proxy_chain(
 
     combined = pd.concat(frames, ignore_index=True)
     fetched_at = pd.Timestamp.now(tz="UTC")
+    # Capture provider-side OI before creating the normalized internal column.
+    # Otherwise an absent provider field could be mistaken for a present field
+    # filled with synthetic zero defaults during normalization.
+    oi_diagnostics = _format_open_interest_diagnostics(
+        combined,
+        now_utc=fetched_at,
+    )
 
     combined["strike"] = pd.to_numeric(combined["strike"], errors="coerce")
     combined["open_interest"] = pd.to_numeric(
@@ -480,10 +487,6 @@ def fetch_proxy_chain(
     )
     if not report.is_valid:
         details = "; ".join(report.errors)
-        oi_diagnostics = _format_open_interest_diagnostics(
-            combined,
-            now_utc=fetched_at,
-        )
         raise DataQualityError(
             f"Rejected {proxy_symbol} snapshot: {details}; "
             f"open_interest_diagnostics=[{oi_diagnostics}]"
