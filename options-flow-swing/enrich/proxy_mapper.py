@@ -24,6 +24,8 @@ from config.settings import (
 _LOGGER = logging.getLogger(__name__)
 _GOLD_HISTORY_MAX_ATTEMPTS = 3
 _GOLD_HISTORY_RETRY_BASE_SECONDS = 1.0
+_PROXY_HISTORY_MAX_ATTEMPTS = 3
+_PROXY_HISTORY_RETRY_BASE_SECONDS = 1.0
 
 
 def _utc_timestamp(value: datetime | pd.Timestamp | None = None) -> pd.Timestamp:
@@ -37,54 +39,92 @@ def _latest_close(
     now_utc: datetime | pd.Timestamp | None = None,
     max_age_hours: float = MAX_UNDERLYING_AGE_HOURS,
 ) -> float | None:
-    """Fetch a positive price only when its source bar timestamp is recent enough."""
-    t = yf.Ticker(ticker)
+    """Fetch a positive price only when its source bar timestamp is recent enough.
+
+    Each bounded retry creates a fresh Yahoo ticker session, then tries the
+    configured interval fallbacks. No cached, synthetic, or un-timestamped
+    price is accepted when the provider is unavailable.
+    """
     now = _utc_timestamp(now_utc)
     failure_categories: list[str] = []
 
-    for period, interval in [("2d", "5m"), ("5d", "1h"), ("5d", "1d")]:
+    for attempt in range(1, _PROXY_HISTORY_MAX_ATTEMPTS + 1):
+        attempt_categories: list[str] = []
         try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r".*raise_errors.*deprecated.*",
-                    category=DeprecationWarning,
-                )
-                hist = t.history(
-                    period=period,
-                    interval=interval,
-                    raise_errors=True,
-                )
-            if hist is None or hist.empty:
-                failure_categories.append("empty_response")
-                continue
-            if "Close" not in hist.columns:
-                failure_categories.append("invalid_data")
-                continue
-            closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
-            if closes.empty:
-                failure_categories.append("invalid_data")
-                continue
-            price = float(closes.iloc[-1])
-            source_time = pd.to_datetime(closes.index[-1], errors="coerce", utc=True)
-            if not np.isfinite(price) or price <= 0 or pd.isna(source_time):
-                failure_categories.append("invalid_data")
-                continue
-            age_hours = (now - source_time).total_seconds() / 3600.0
-            if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
-                failure_categories.append("stale_data")
-                continue
-            if age_hours > max_age_hours:
-                failure_categories.append("stale_data")
-                continue
-            return price
+            session = yf.Ticker(ticker)
         except Exception as exc:
-            failure_categories.append(diagnose_provider_failure(exc).category)
+            attempt_categories.append(diagnose_provider_failure(exc).category)
+            session = None
+
+        if session is not None:
+            for period, interval in [("2d", "5m"), ("5d", "1h"), ("5d", "1d")]:
+                try:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=r".*raise_errors.*deprecated.*",
+                            category=DeprecationWarning,
+                        )
+                        hist = session.history(
+                            period=period,
+                            interval=interval,
+                            raise_errors=True,
+                        )
+                    if hist is None or hist.empty:
+                        attempt_categories.append("empty_response")
+                        continue
+                    if "Close" not in hist.columns:
+                        attempt_categories.append("invalid_data")
+                        continue
+                    closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                    if closes.empty:
+                        attempt_categories.append("invalid_data")
+                        continue
+                    price = float(closes.iloc[-1])
+                    source_time = pd.to_datetime(closes.index[-1], errors="coerce", utc=True)
+                    if not np.isfinite(price) or price <= 0 or pd.isna(source_time):
+                        attempt_categories.append("invalid_data")
+                        continue
+                    age_hours = (now - source_time).total_seconds() / 3600.0
+                    if age_hours < -(MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0):
+                        attempt_categories.append("stale_data")
+                        continue
+                    if age_hours > max_age_hours:
+                        attempt_categories.append("stale_data")
+                        continue
+                    if attempt > 1:
+                        _LOGGER.info(
+                            "Recovered proxy reference history for %s on attempt %d/%d; "
+                            "previous_failure_categories=%s.",
+                            ticker,
+                            attempt,
+                            _PROXY_HISTORY_MAX_ATTEMPTS,
+                            ",".join(dict.fromkeys(failure_categories)),
+                        )
+                    return price
+                except Exception as exc:
+                    attempt_categories.append(diagnose_provider_failure(exc).category)
+
+        failure_categories.extend(attempt_categories)
+        categories = ",".join(dict.fromkeys(attempt_categories)) or "provider_error"
+        if attempt < _PROXY_HISTORY_MAX_ATTEMPTS:
+            delay_seconds = _PROXY_HISTORY_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+            _LOGGER.warning(
+                "Proxy reference history for %s failed on attempt %d/%d across configured intervals; "
+                "failure_categories=%s; retrying with a fresh provider session in %.1fs.",
+                ticker,
+                attempt,
+                _PROXY_HISTORY_MAX_ATTEMPTS,
+                categories,
+                delay_seconds,
+            )
+            time.sleep(delay_seconds)
 
     _LOGGER.warning(
-        "Proxy reference history unavailable for %s across configured intervals; "
-        "failure_categories=%s.",
+        "Proxy reference history unavailable for %s after %d fresh-session attempts across configured "
+        "intervals; failure_categories=%s.",
         ticker,
+        _PROXY_HISTORY_MAX_ATTEMPTS,
         ",".join(dict.fromkeys(failure_categories)) or "provider_error",
     )
     return None
@@ -356,7 +396,10 @@ def fetch_live_calibration(
 
     proxy_spot = _latest_close(proxy_symbol, now_utc=now)
     if proxy_spot is None:
-        raise RuntimeError(f"Failed to fetch price data for proxy {proxy_symbol}")
+        raise RuntimeError(
+            f"Failed to fetch price data for proxy {proxy_symbol}; "
+            "see preceding provider-history diagnostics for failure categories."
+        )
 
     if broker_spot_override is not None:
         reference_price = float(broker_spot_override)
