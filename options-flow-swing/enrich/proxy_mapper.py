@@ -33,12 +33,19 @@ def _utc_timestamp(value: datetime | pd.Timestamp | None = None) -> pd.Timestamp
     return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
 
 
+@dataclass(frozen=True)
+class _TimestampedClose:
+    price: float
+    asof_utc: pd.Timestamp
+    interval: str
+
+
 def _latest_close(
     ticker: str,
     *,
     now_utc: datetime | pd.Timestamp | None = None,
     max_age_hours: float = MAX_UNDERLYING_AGE_HOURS,
-) -> float | None:
+) -> _TimestampedClose | None:
     """Fetch a positive price only when its source bar timestamp is recent enough.
 
     Each bounded retry creates a fresh Yahoo ticker session, then tries the
@@ -101,7 +108,11 @@ def _latest_close(
                             _PROXY_HISTORY_MAX_ATTEMPTS,
                             ",".join(dict.fromkeys(failure_categories)),
                         )
-                    return price
+                    return _TimestampedClose(
+                        price=price,
+                        asof_utc=source_time,
+                        interval=interval,
+                    )
                 except Exception as exc:
                     attempt_categories.append(diagnose_provider_failure(exc).category)
 
@@ -325,6 +336,10 @@ class ProxyCalibration:
     reference_age_minutes: float | None = None
     proxy_age_minutes: float | None = None
     calibration_method: str = ""
+    reference_source_symbol: str | None = None
+    reference_interval: str | None = None
+    proxy_interval: str | None = None
+    source_pair_skew_minutes: float | None = None
 
     @property
     def broker_spot(self) -> float:
@@ -392,31 +407,56 @@ def fetch_live_calibration(
             reference_age_minutes=round(reference_age, 2),
             proxy_age_minutes=round(proxy_age, 2),
             calibration_method="GLD_TO_GC_FUTURES_EQUIVALENT",
+            reference_source_symbol=futures_symbol,
+            reference_interval=GOLD_REFERENCE_INTERVAL,
+            proxy_interval=GOLD_REFERENCE_INTERVAL,
+            source_pair_skew_minutes=round(
+                abs((futures_asof - proxy_asof).total_seconds()) / 60.0,
+                2,
+            ),
         )
 
-    proxy_spot = _latest_close(proxy_symbol, now_utc=now)
-    if proxy_spot is None:
+    proxy_quote = _latest_close(proxy_symbol, now_utc=now)
+    if proxy_quote is None:
         raise RuntimeError(
             f"Failed to fetch price data for proxy {proxy_symbol}; "
             "see preceding provider-history diagnostics for failure categories."
         )
 
+    reference_quote: _TimestampedClose | None = None
     if broker_spot_override is not None:
         reference_price = float(broker_spot_override)
         reference_symbol = target_symbol
         calibration_method = "BROKER_SPOT_OVERRIDE"
     elif target_symbol == "NAS100":
-        ndx_spot = _latest_close("^NDX", now_utc=now)
-        if ndx_spot is None:
-            raise RuntimeError("Failed to fetch ^NDX reference price")
-        reference_price = ndx_spot
+        reference_quote = _latest_close("^NDX", now_utc=now)
+        if reference_quote is None:
+            raise RuntimeError(
+                "Failed to fetch ^NDX reference price; "
+                "see preceding provider-history diagnostics for failure categories."
+            )
+        reference_price = reference_quote.price
         reference_symbol = target_symbol
         calibration_method = "INDEX_REFERENCE"
     else:
         raise ValueError(f"Unsupported target symbol: {target_symbol}")
 
+    proxy_spot = proxy_quote.price
     if not np.isfinite(reference_price) or reference_price <= 0 or not np.isfinite(proxy_spot) or proxy_spot <= 0:
         raise RuntimeError(f"Invalid calibration prices for {target_symbol}/{proxy_symbol}.")
+
+    reference_asof = reference_quote.asof_utc if reference_quote is not None else None
+    reference_age = (
+        (now - reference_asof).total_seconds() / 60.0
+        if reference_asof is not None
+        else None
+    )
+    proxy_age = (now - proxy_quote.asof_utc).total_seconds() / 60.0
+    pair_skew = (
+        abs((reference_asof - proxy_quote.asof_utc).total_seconds()) / 60.0
+        if reference_asof is not None
+        else None
+    )
 
     return ProxyCalibration(
         target_symbol=target_symbol,
@@ -426,5 +466,13 @@ def fetch_live_calibration(
         ratio=reference_price / proxy_spot,
         reference_symbol=reference_symbol,
         calibrated_at_utc=now.isoformat(),
+        reference_asof_utc=reference_asof.isoformat() if reference_asof is not None else None,
+        proxy_asof_utc=proxy_quote.asof_utc.isoformat(),
+        reference_age_minutes=round(reference_age, 2) if reference_age is not None else None,
+        proxy_age_minutes=round(proxy_age, 2),
         calibration_method=calibration_method,
+        reference_source_symbol="^NDX" if reference_quote is not None else None,
+        reference_interval=reference_quote.interval if reference_quote is not None else None,
+        proxy_interval=proxy_quote.interval,
+        source_pair_skew_minutes=round(pair_skew, 2) if pair_skew is not None else None,
     )
