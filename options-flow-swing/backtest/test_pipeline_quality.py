@@ -654,9 +654,12 @@ def test_proxy_reference_history_retries_dns_with_a_fresh_session(
     monkeypatch.setattr(proxy_mod.time, "sleep", sleep_calls.append)
     caplog.set_level(20, logger="enrich.proxy_mapper")
 
-    price = proxy_mod._latest_close("QQQ", now_utc=now)
+    quote = proxy_mod._latest_close("QQQ", now_utc=now)
 
-    assert price == pytest.approx(600.0)
+    assert quote is not None
+    assert quote.price == pytest.approx(600.0)
+    assert quote.asof_utc == pd.Timestamp(now - timedelta(minutes=5))
+    assert quote.interval == "5m"
     assert len(sessions) == 2
     assert sleep_calls == [1.0]
     assert "failure_categories=dns_network" in caplog.text
@@ -689,13 +692,126 @@ def test_proxy_reference_history_exhausted_dns_retries_never_uses_stale_fallback
     monkeypatch.setattr(proxy_mod.time, "sleep", sleep_calls.append)
     caplog.set_level(30, logger="enrich.proxy_mapper")
 
-    price = proxy_mod._latest_close("QQQ", now_utc=now)
+    quote = proxy_mod._latest_close("QQQ", now_utc=now)
 
-    assert price is None
+    assert quote is None
     assert len(sessions) == 3
     assert sleep_calls == [1.0, 2.0]
     assert "after 3 fresh-session attempts" in caplog.text
     assert "failure_categories=dns_network" in caplog.text
+
+
+def test_proxy_reference_history_uses_the_interval_that_supplied_the_valid_close(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+    interval_calls = []
+
+    class IntervalFallbackTicker:
+        def history(self, **kwargs):
+            interval = kwargs["interval"]
+            interval_calls.append(interval)
+            source_time = (
+                pd.Timestamp(now - timedelta(days=5))
+                if interval == "5m"
+                else pd.Timestamp(now - timedelta(minutes=20))
+            )
+            return pd.DataFrame(
+                {"Close": [600.0]},
+                index=pd.DatetimeIndex([source_time]),
+            )
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", lambda symbol: IntervalFallbackTicker())
+
+    quote = proxy_mod._latest_close("QQQ", now_utc=now)
+
+    assert quote is not None
+    assert quote.price == pytest.approx(600.0)
+    assert quote.asof_utc == pd.Timestamp(now - timedelta(minutes=20))
+    assert quote.interval == "1h"
+    assert interval_calls == ["5m", "1h"]
+
+
+@pytest.mark.parametrize("missing_timestamp", [False, True], ids=["stale", "missing"])
+def test_proxy_reference_history_rejects_stale_or_missing_source_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    missing_timestamp: bool,
+):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+    source_time = pd.NaT if missing_timestamp else pd.Timestamp(now - timedelta(days=5))
+    sessions = []
+
+    class InvalidTimestampTicker:
+        def history(self, **kwargs):
+            return pd.DataFrame(
+                {"Close": [600.0]},
+                index=pd.DatetimeIndex([source_time]),
+            )
+
+    def fake_ticker(symbol: str):
+        sessions.append(symbol)
+        return InvalidTimestampTicker()
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", fake_ticker)
+    monkeypatch.setattr(proxy_mod.time, "sleep", lambda _: None)
+    caplog.set_level(30, logger="enrich.proxy_mapper")
+
+    quote = proxy_mod._latest_close("QQQ", now_utc=now)
+
+    assert quote is None
+    assert len(sessions) == 3
+    expected_category = "invalid_data" if missing_timestamp else "stale_data"
+    assert f"failure_categories={expected_category}" in caplog.text
+
+
+def test_nas100_calibration_preserves_ndx_and_qqq_source_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+    source_times = {
+        "QQQ": pd.Timestamp("2026-12-03T16:55:00Z"),
+        "^NDX": pd.Timestamp("2026-12-03T16:52:00Z"),
+    }
+    prices = {"QQQ": 673.54, "^NDX": 27679.60}
+
+    class TimestampedTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            assert kwargs["raise_errors"] is True
+            return pd.DataFrame(
+                {"Close": [prices[self.symbol]]},
+                index=pd.DatetimeIndex([source_times[self.symbol]]),
+            )
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", TimestampedTicker)
+
+    calibration = proxy_mod.fetch_live_calibration(
+        target_symbol="NAS100",
+        proxy_symbol="QQQ",
+        now_utc=now,
+    )
+
+    assert calibration.reference_symbol == "NAS100"
+    assert calibration.reference_source_symbol == "^NDX"
+    assert calibration.reference_price == pytest.approx(27679.60)
+    assert calibration.proxy_spot == pytest.approx(673.54)
+    assert calibration.reference_asof_utc == "2026-12-03T16:52:00+00:00"
+    assert calibration.proxy_asof_utc == "2026-12-03T16:55:00+00:00"
+    assert calibration.reference_age_minutes == pytest.approx(8.0)
+    assert calibration.proxy_age_minutes == pytest.approx(5.0)
+    assert calibration.reference_interval == "5m"
+    assert calibration.proxy_interval == "5m"
+    assert calibration.source_pair_skew_minutes == pytest.approx(3.0)
+    assert calibration.calibration_method == "INDEX_REFERENCE"
 
 
 def test_proxy_spot_fetch_has_no_synthetic_fallback():
