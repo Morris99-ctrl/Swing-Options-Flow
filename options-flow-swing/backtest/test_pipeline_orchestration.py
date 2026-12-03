@@ -153,6 +153,37 @@ def test_pipeline_optional_research_failure_does_not_invalidate_dispatched_signa
     assert "live signal batch remains valid" in caplog.text
 
 
+def test_pipeline_calibration_audit_logs_ndx_qqq_source_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    summaries, _, _, _ = _install_core_stubs(monkeypatch)
+    nas100 = summaries["NAS100"]
+    nas100.reference_source_symbol = "^NDX"
+    nas100.reference_interval = "1h"
+    nas100.proxy_interval = "5m"
+    nas100.reference_asof_utc = "2026-12-03T16:52:00+00:00"
+    nas100.proxy_asof_utc = "2026-12-03T16:55:00+00:00"
+    nas100.reference_age_minutes = 8.0
+    nas100.proxy_age_minutes = 5.0
+    nas100.source_pair_skew_minutes = 3.0
+
+    monkeypatch.setattr(pipeline, "run_swing_regime_backtest", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline, "evaluate_historical_wall_reactions", lambda *args, **kwargs: None)
+    caplog.set_level(logging.INFO, logger="swing_pipeline")
+
+    assert pipeline.run_eod_pipeline(dispatch_webhooks=False) is True
+
+    assert "reference_source_symbol=^NDX" in caplog.text
+    assert "reference_interval=1h" in caplog.text
+    assert "proxy_interval=5m" in caplog.text
+    assert "reference_asof_utc=2026-12-03T16:52:00+00:00" in caplog.text
+    assert "reference_age_minutes=8.0" in caplog.text
+    assert "proxy_asof_utc=2026-12-03T16:55:00+00:00" in caplog.text
+    assert "proxy_age_minutes=5.0" in caplog.text
+    assert "source_pair_skew_minutes=3.0" in caplog.text
+
+
 def test_pipeline_history_persistence_failure_blocks_webhook_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ):
