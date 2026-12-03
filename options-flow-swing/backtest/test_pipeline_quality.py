@@ -814,7 +814,7 @@ def test_fetch_proxy_chain_zero_oi_rejection_includes_provider_diagnostics(
             assert requested_expiry == expiry
             rows = [
                 {
-                    "contractSymbol": f"TEST-{requested_expiry}-{option_type}",
+                    "contractSymbol": f"TEST-{requested_expiry}-CONTRACT",
                     "strike": 100.0,
                     "lastTradeDate": now,
                     "lastPrice": 2.0,
