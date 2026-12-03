@@ -621,6 +621,83 @@ def test_live_snapshot_validator_rejects_missing_source_timestamps_and_bad_spot(
     assert any("future" in error.lower() for error in report.errors)
 
 
+def test_proxy_reference_history_retries_dns_with_a_fresh_session(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+    sessions = []
+    sleep_calls = []
+
+    class FakeTicker:
+        def __init__(self, symbol: str, session_number: int):
+            self.symbol = symbol
+            self.session_number = session_number
+
+        def history(self, **kwargs):
+            assert self.symbol == "QQQ"
+            if self.session_number == 1:
+                raise OSError("Temporary failure in name resolution")
+            return pd.DataFrame(
+                {"Close": [600.0]},
+                index=pd.DatetimeIndex([pd.Timestamp(now - timedelta(minutes=5))]),
+            )
+
+    def fake_ticker(symbol: str):
+        session = FakeTicker(symbol, len(sessions) + 1)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", fake_ticker)
+    monkeypatch.setattr(proxy_mod.time, "sleep", sleep_calls.append)
+    caplog.set_level(20, logger="enrich.proxy_mapper")
+
+    price = proxy_mod._latest_close("QQQ", now_utc=now)
+
+    assert price == pytest.approx(600.0)
+    assert len(sessions) == 2
+    assert sleep_calls == [1.0]
+    assert "failure_categories=dns_network" in caplog.text
+    assert "Recovered proxy reference history for QQQ on attempt 2/3" in caplog.text
+
+
+def test_proxy_reference_history_exhausted_dns_retries_never_uses_stale_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    import enrich.proxy_mapper as proxy_mod
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+    sessions = []
+    sleep_calls = []
+
+    class UnavailableTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            raise OSError("Temporary failure in name resolution")
+
+    def fake_ticker(symbol: str):
+        session = UnavailableTicker(symbol)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(proxy_mod.yf, "Ticker", fake_ticker)
+    monkeypatch.setattr(proxy_mod.time, "sleep", sleep_calls.append)
+    caplog.set_level(30, logger="enrich.proxy_mapper")
+
+    price = proxy_mod._latest_close("QQQ", now_utc=now)
+
+    assert price is None
+    assert len(sessions) == 3
+    assert sleep_calls == [1.0, 2.0]
+    assert "after 3 fresh-session attempts" in caplog.text
+    assert "failure_categories=dns_network" in caplog.text
+
+
 def test_proxy_spot_fetch_has_no_synthetic_fallback():
     from ingest.chain_fetcher import _get_proxy_spot
 
