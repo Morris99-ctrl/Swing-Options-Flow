@@ -289,24 +289,33 @@ def _format_open_interest_diagnostics(
 
     current = pd.Timestamp(now_utc if now_utc is not None else datetime.now(timezone.utc))
     current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
-    new_york = current.tz_convert("America/New_York")
-    minute_of_day = new_york.hour * 60 + new_york.minute
-
-    if new_york.weekday() >= 5:
-        clock_hint = "WEEKEND_CLOCK"
-    elif minute_of_day < (9 * 60 + 30):
-        clock_hint = "PRE_MARKET_CLOCK"
-    elif minute_of_day < (16 * 60):
-        clock_hint = "REGULAR_HOURS_CLOCK_WINDOW"
+    try:
+        new_york = current.tz_convert("America/New_York")
+    except Exception as exc:
+        # A missing Windows IANA timezone database must never mask the original
+        # data-quality failure or turn a diagnostic into a pipeline crash.
+        clock_hint = "UNAVAILABLE_TIMEZONE_DATA"
+        new_york_time = "unavailable"
+        timezone_error = type(exc).__name__
     else:
-        clock_hint = "AFTER_HOURS_CLOCK"
+        minute_of_day = new_york.hour * 60 + new_york.minute
+        if new_york.weekday() >= 5:
+            clock_hint = "WEEKEND_CLOCK"
+        elif minute_of_day < (9 * 60 + 30):
+            clock_hint = "PRE_MARKET_CLOCK"
+        elif minute_of_day < (16 * 60):
+            clock_hint = "REGULAR_HOURS_CLOCK_WINDOW"
+        else:
+            clock_hint = "AFTER_HOURS_CLOCK"
+        new_york_time = new_york.isoformat(timespec="minutes")
+        timezone_error = "none"
 
     return (
         f"field={field_label}; field_present={field_present}; contracts={contract_count}; "
         f"positive={positive_count}; zero={zero_count}; missing={missing_count}; "
         f"invalid={invalid_count}; negative={negative_count}; total={total_oi:,.2f}; "
         f"us_equity_clock_hint={clock_hint}; "
-        f"new_york_time={new_york.isoformat(timespec='minutes')}; "
+        f"new_york_time={new_york_time}; timezone_error={timezone_error}; "
         "holiday_calendar=not_checked"
     )
 
