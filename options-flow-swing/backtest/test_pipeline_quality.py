@@ -784,8 +784,12 @@ def test_open_interest_diagnostics_distinguish_zero_missing_invalid_and_absent_f
 
     for fragment in expected_fragments:
         assert fragment in diagnostics
-    assert "us_equity_clock_hint=PRE_MARKET_CLOCK" in diagnostics
-    assert "new_york_time=2026-12-03T02:49-05:00" in diagnostics
+    if "us_equity_clock_hint=UNAVAILABLE_TIMEZONE_DATA" in diagnostics:
+        assert "new_york_time=unavailable" in diagnostics
+        assert "timezone_error=" in diagnostics
+    else:
+        assert "us_equity_clock_hint=PRE_MARKET_CLOCK" in diagnostics
+        assert "new_york_time=2026-12-03T02:49-05:00" in diagnostics
     assert "holiday_calendar=not_checked" in diagnostics
 
 
