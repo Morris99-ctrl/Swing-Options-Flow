@@ -3,7 +3,7 @@
 from __future__ import annotations
 from enrich.run_manifest import append_run_manifest, build_enrichment_run_record
 
-from datetime import timezone
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 from typing import Any
@@ -12,13 +12,17 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from config.settings import SWING_INSTRUMENTS
+from config.settings import (
+    MAX_CHAIN_AGE_HOURS,
+    MAX_FUTURE_TIMESTAMP_SKEW_MINUTES,
+    SWING_INSTRUMENTS,
+)
 
 import os
 import uuid
 
 import logging
-from enrich.data_quality import validate_option_chain_df, validate_strike_gex_df
+from enrich.data_quality import DataQualityError, validate_option_chain_df, validate_strike_gex_df
 
 logger = logging.getLogger(__name__)
 
@@ -121,22 +125,16 @@ def resolve_non_zero_oi_snapshot(
 
 
 def _infer_spot_price(contracts_df: pd.DataFrame, proxy_symbol: str) -> float:
-    """Extracts proxy spot price from contract rows or falls back to OI-weighted strike / defaults."""
+    """Return a real underlying reference from the chain; never infer spot from strikes."""
     for col in ("spot_price", "underlying_price", "proxy_spot", "spot"):
         if col in contracts_df.columns:
-            vals = pd.to_numeric(contracts_df[col], errors="coerce").dropna()
-            vals = vals[vals > 0]
-            if not vals.empty:
-                return float(vals.iloc[0])
-
-    strikes = pd.to_numeric(contracts_df.get("strike", pd.Series(dtype=float)), errors="coerce")
-    oi_col = "openInterest" if "openInterest" in contracts_df.columns else "open_interest"
-    oi = pd.to_numeric(contracts_df.get(oi_col, pd.Series(dtype=float)), errors="coerce").fillna(0.0)
-    valid = (strikes > 0) & (oi > 0)
-    if valid.any():
-        return float((strikes[valid] * oi[valid]).sum() / oi[valid].sum())
-
-    return 330.0 if proxy_symbol.upper() == "GLD" else 500.0
+            values = pd.to_numeric(contracts_df[col], errors="coerce")
+            values = values[values.notna() & np.isfinite(values) & (values > 0)]
+            if not values.empty:
+                return float(values.iloc[0])
+    raise ValueError(
+        f"Missing valid underlying spot for {proxy_symbol}; refusing to infer it from option strikes or defaults."
+    )
 
 
 def enrich_chain_df(
@@ -155,14 +153,12 @@ def enrich_chain_df(
         return pd.DataFrame()
 
     df = chain_df.copy()
-    snap_str = str(
-        snapshot_date
-        or (
-            df["snapshot_date"].iloc[0]
-            if "snapshot_date" in df.columns and not df["snapshot_date"].dropna().empty
-            else "2026-11-29"
-        )
-    )
+    if snapshot_date is not None:
+        snap_str = str(snapshot_date)
+    elif "snapshot_date" in df.columns and not df["snapshot_date"].dropna().empty:
+        snap_str = str(df["snapshot_date"].dropna().iloc[0])
+    else:
+        raise ValueError("snapshot_date is required; no synthetic historical date is permitted.")
 
     if spot_price is not None and float(spot_price) > 0:
         spot = float(spot_price)
@@ -181,43 +177,56 @@ def enrich_chain_df(
     df["open_interest"] = df["oi_clean"]
     df["volume"] = pd.to_numeric(df.get("volume", 0.0), errors="coerce").fillna(0.0)
 
-    iv_col = next(
-        (c for c in ("impliedVolatility", "implied_volatility", "iv") if c in df.columns),
-        None,
-    )
-    if iv_col is not None:
-        iv_series = pd.to_numeric(df[iv_col], errors="coerce")
-        if not iv_series.dropna().empty and float(iv_series.dropna().median()) > 3.0:
-            iv_series = iv_series / 100.0
-        df["iv_clean"] = iv_series.clip(lower=0.05, upper=2.50).fillna(0.22)
-    else:
-        df["iv_clean"] = 0.22
-
-    if "dte" in df.columns:
-        dte_series = pd.to_numeric(df["dte"], errors="coerce")
-    else:
-        exp_col = "expiry" if "expiry" in df.columns else ("expiration" if "expiration" in df.columns else None)
-        if exp_col is not None:
-            ref_dt = pd.to_datetime(snap_str, errors="coerce")
-            if pd.isna(ref_dt):
-                ref_dt = pd.Timestamp.now(tz=timezone.utc).tz_localize(None)
-            exp_dt = pd.to_datetime(df[exp_col], errors="coerce")
-            dte_series = (exp_dt - ref_dt).dt.days
-        else:
-            dte_series = pd.Series(21.0, index=df.index)
-
-    df["dte"] = dte_series.fillna(21.0).clip(lower=1.0)
-    t_years = df["dte"] / 365.0
-
     if "gamma" in df.columns:
         existing_gamma = pd.to_numeric(df["gamma"], errors="coerce")
     else:
         existing_gamma = pd.Series(np.nan, index=df.index)
 
+    iv_col = next(
+        (c for c in ("impliedVolatility", "implied_volatility", "iv") if c in df.columns),
+        None,
+    )
+    if iv_col is None:
+        iv_series = pd.Series(np.nan, index=df.index, dtype=float)
+    else:
+        iv_series = pd.to_numeric(df[iv_col], errors="coerce")
+        if not iv_series.dropna().empty and float(iv_series.dropna().median()) > 3.0:
+            iv_series = iv_series / 100.0
+
+    invalid_iv = iv_series.isna() | (~np.isfinite(iv_series)) | (iv_series <= 0) | (iv_series > 3.0)
+    positive_oi_missing_iv = (df["oi_clean"] > 0) & invalid_iv
+    positive_oi_missing_gamma = positive_oi_missing_iv & (
+        existing_gamma.isna() | (~np.isfinite(existing_gamma)) | (existing_gamma <= 0)
+    )
+    if positive_oi_missing_gamma.any():
+        raise ValueError(
+            f"Cannot calculate GEX: {int(positive_oi_missing_gamma.sum())} positive-OI contracts "
+            "have neither valid implied volatility nor supplied gamma."
+        )
+    df["iv_clean"] = iv_series.where(~invalid_iv, np.nan)
+
+    if "dte" in df.columns:
+        dte_series = pd.to_numeric(df["dte"], errors="coerce")
+    else:
+        exp_col = "expiry" if "expiry" in df.columns else ("expiration" if "expiration" in df.columns else None)
+        if exp_col is None:
+            raise ValueError("Missing DTE/expiration input; refusing to substitute a default tenor.")
+        ref_dt = pd.to_datetime(snap_str, errors="coerce")
+        if pd.isna(ref_dt):
+            raise ValueError(f"Invalid snapshot_date for DTE calculation: {snap_str!r}")
+        exp_dt = pd.to_datetime(df[exp_col], errors="coerce")
+        dte_series = (exp_dt - ref_dt).dt.days
+
+    invalid_dte = dte_series.isna() | (~np.isfinite(dte_series)) | (dte_series <= 0)
+    if invalid_dte.any():
+        raise ValueError(f"Cannot calculate GEX: {int(invalid_dte.sum())} contracts have invalid/non-positive DTE.")
+    df["dte"] = dte_series.astype(float)
+    t_years = df["dte"] / 365.0
+
     computed_gamma = pd.Series(
         [
             _bs_gamma(float(s), float(k), float(t), float(v), risk_free_rate)
-            if (pd.notna(s) and s > 0 and pd.notna(k) and k > 0 and pd.notna(t) and t > 0)
+            if (pd.notna(s) and s > 0 and pd.notna(k) and k > 0 and pd.notna(t) and t > 0 and pd.notna(v) and v > 0)
             else 0.0
             for s, k, t, v in zip(df["spot_price"], df["strike"], t_years, df["iv_clean"])
         ],
@@ -394,10 +403,9 @@ def _save_strike_gex_parquet(strike_gex: pd.DataFrame, snapshot_date: str, targe
 
 def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str, pd.DataFrame]:
     """
-    Reads `raw_option_chains` from DuckDB (falling back to the most recent snapshot
-    with positive OI if the latest snapshot has 0 OI), persists strike GEX Parquet
-    files atomically, appends a manifest audit record per symbol, and returns
-    `{target_symbol: strike_gex_df}`.
+    Reads the latest `raw_option_chains` snapshot from DuckDB. If that snapshot
+    has zero OI, stale timestamps, or missing source metadata, no prior snapshot is
+    substituted for current levels. Valid profiles are persisted and audited.
     """
     if not db_path.exists():
         raise FileNotFoundError(f"DuckDB database not found at {db_path}")
@@ -407,6 +415,17 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
         tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
         if "raw_option_chains" not in tables:
             raise FileNotFoundError("Table `raw_option_chains` not found in DuckDB.")
+
+        raw_columns = {row[0] for row in con.execute("DESCRIBE raw_option_chains").fetchall()}
+        required_metadata = {"underlying_asof_utc", "chain_fetched_at_utc"}
+        missing_metadata = sorted(required_metadata - raw_columns)
+        if missing_metadata:
+            message = (
+                "Refusing legacy/unverified option data: raw_option_chains lacks source timestamp columns "
+                f"{missing_metadata}. Refresh option chains to create timestamped snapshots."
+            )
+            logger.error(message)
+            raise DataQualityError(message)
 
         results: dict[str, pd.DataFrame] = {}
         for target_symbol, cfg in SWING_INSTRUMENTS.items():
@@ -432,12 +451,70 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 symbols=candidates,
                 latest_snapshot_date=requested_date_str,
             )
+            if str(eff_date) != requested_date_str:
+                raise DataQualityError(
+                    f"[{target_symbol}] Latest snapshot {requested_date_str} has zero OI. "
+                    f"Prior snapshot {eff_date} will not be substituted for current levels; refresh the chain."
+                )
+            if contracts_df.empty:
+                logger.error("[%s] No contracts available after OI snapshot resolution; refusing profile.", target_symbol)
+                continue
+
+            underlying_times = pd.to_datetime(contracts_df["underlying_asof_utc"], errors="coerce", utc=True)
+            chain_times = pd.to_datetime(contracts_df["chain_fetched_at_utc"], errors="coerce", utc=True)
+            if underlying_times.isna().any() or chain_times.isna().any():
+                logger.error("[%s] Snapshot lacks valid source timestamps; refusing profile.", target_symbol)
+                continue
+            now_utc = pd.Timestamp.now(tz="UTC")
+            underlying_age = (now_utc - underlying_times.min()).total_seconds() / 3600.0
+            chain_age = (now_utc - chain_times.min()).total_seconds() / 3600.0
+            underlying_future_age = (now_utc - underlying_times.max()).total_seconds() / 3600.0
+            chain_future_age = (now_utc - chain_times.max()).total_seconds() / 3600.0
+            future_limit_hours = MAX_FUTURE_TIMESTAMP_SKEW_MINUTES / 60.0
+            if underlying_future_age < -future_limit_hours or chain_future_age < -future_limit_hours:
+                logger.error("[%s] Snapshot contains a source timestamp in the future; refusing profile.", target_symbol)
+                continue
+            if underlying_age > MAX_CHAIN_AGE_HOURS or chain_age > MAX_CHAIN_AGE_HOURS:
+                logger.error(
+                    "[%s] Snapshot is stale (underlying %.1fh, chain %.1fh; limit %.1fh); refusing profile.",
+                    target_symbol, underlying_age, chain_age, MAX_CHAIN_AGE_HOURS,
+                )
+                continue
+
             strike_gex = enrich_contracts_to_strike_gex(
                 contracts_df=contracts_df,
                 proxy_symbol=proxy_symbol,
                 snapshot_date=eff_date,
                 requested_snapshot_date=requested_date_str,
+                strict_quality=True,
             )
+            # Preserve source times and quote coverage through aggregation for
+            # dashboard display and the enrichment audit trail.
+            strike_gex["underlying_asof_utc"] = underlying_times.min().isoformat()
+            strike_gex["chain_fetched_at_utc"] = chain_times.max().isoformat()
+
+            oi_values = pd.to_numeric(
+                contracts_df.get("open_interest", contracts_df.get("openInterest", 0.0)),
+                errors="coerce",
+            ).fillna(0.0).clip(lower=0.0)
+            total_snapshot_oi = float(oi_values.sum())
+            if "quote_is_valid" in contracts_df.columns and total_snapshot_oi > 0:
+                valid_quote_mask = contracts_df["quote_is_valid"].fillna(False).astype(bool)
+                quote_oi = float(oi_values[valid_quote_mask].sum())
+                quote_coverage_pct = 100.0 * quote_oi / total_snapshot_oi
+            else:
+                quote_coverage_pct = 0.0
+            strike_gex["quote_oi_coverage_pct"] = quote_coverage_pct
+
+            quality_warnings = [
+                "Provider does not expose dependable per-contract bid/ask quote-update timestamps; "
+                "chain_fetched_at_utc is the local download time, not a provider quote timestamp."
+            ]
+            if quote_coverage_pct < 80.0:
+                quality_warnings.append(
+                    f"Only {quote_coverage_pct:.1f}% of snapshot open interest has a valid bid-ask quote."
+                )
+
             _save_strike_gex_parquet(strike_gex, requested_date_str, target_symbol)
             results[target_symbol] = strike_gex
 
@@ -447,6 +524,7 @@ def run_enrichment_for_latest_snapshot(db_path: Path = DUCKDB_PATH) -> dict[str,
                 requested_snapshot_date=requested_date_str,
                 effective_snapshot_date=str(eff_date),
                 strike_gex=strike_gex,
+                quality_warnings=quality_warnings,
             )
             append_run_manifest(run_record)
 

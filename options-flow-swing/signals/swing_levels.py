@@ -28,6 +28,21 @@ class SwingLevelSummary:
     gamma_flip_broker: float | None
     top_gex_magnet_proxy: float
     top_gex_magnet_broker: float
+    # "broker" fields above are retained for storage/backward compatibility.
+    # For XAUUSD they now hold GC futures-equivalent values, never XAUUSD spot.
+    reference_symbol: str = ""
+    reference_asof_utc: str | None = None
+    proxy_asof_utc: str | None = None
+    reference_age_minutes: float | None = None
+    proxy_age_minutes: float | None = None
+    calibration_method: str = ""
+    futures_symbol: str | None = None
+    futures_price: float | None = None
+    calibrated_at_utc: str | None = None
+    reference_source_symbol: str | None = None
+    reference_interval: str | None = None
+    proxy_interval: str | None = None
+    source_pair_skew_minutes: float | None = None
 
 
 def _estimate_gamma_flip(strike_gex: pd.DataFrame, spot: float) -> float | None:
@@ -58,7 +73,6 @@ def compute_swing_levels(
     strike_gex: pd.DataFrame,
     target_symbol: str,
     broker_spot_override: float | None = None,
-    fallback_gold_basis: float = 0.0,
 ) -> SwingLevelSummary:
     cfg = SWING_INSTRUMENTS[target_symbol]
     cal = fetch_live_calibration(
@@ -66,7 +80,6 @@ def compute_swing_levels(
         proxy_symbol=cfg.primary_proxy,
         broker_spot_override=broker_spot_override,
         futures_symbol=cfg.futures_proxy,
-        fallback_gold_basis=fallback_gold_basis,
     )
 
     spot = float(strike_gex["spot_price"].iloc[0])
@@ -100,21 +113,34 @@ def compute_swing_levels(
         proxy_symbol=cfg.primary_proxy,
         snapshot_date=pd.to_datetime(strike_gex["snapshot_date"].iloc[0]).strftime("%Y-%m-%d"),
         proxy_spot=round(spot, 2),
-        broker_spot_est=cal.broker_spot,
+        broker_spot_est=cal.reference_price,
         conversion_ratio=round(cal.ratio, 4),
         total_net_gex_m=round(total_net_gex / 1e6, 2),
         regime=regime,
         put_call_oi_ratio=pcr_oi,
         call_wall_proxy=call_wall_proxy,
-        call_wall_broker=float(cal.proxy_strike_to_broker(call_wall_proxy)),
+        call_wall_broker=float(cal.proxy_strike_to_reference(call_wall_proxy)),
         put_wall_proxy=put_wall_proxy,
-        put_wall_broker=float(cal.proxy_strike_to_broker(put_wall_proxy)),
+        put_wall_broker=float(cal.proxy_strike_to_reference(put_wall_proxy)),
         gamma_flip_proxy=round(gamma_flip_proxy, 2) if gamma_flip_proxy is not None else None,
         gamma_flip_broker=(
-            float(cal.proxy_strike_to_broker(gamma_flip_proxy)) if gamma_flip_proxy is not None else None
+            float(cal.proxy_strike_to_reference(gamma_flip_proxy)) if gamma_flip_proxy is not None else None
         ),
         top_gex_magnet_proxy=magnet_proxy,
-        top_gex_magnet_broker=float(cal.proxy_strike_to_broker(magnet_proxy)),
+        top_gex_magnet_broker=float(cal.proxy_strike_to_reference(magnet_proxy)),
+        reference_symbol=cal.reference_symbol,
+        reference_asof_utc=cal.reference_asof_utc,
+        proxy_asof_utc=cal.proxy_asof_utc,
+        reference_age_minutes=cal.reference_age_minutes,
+        proxy_age_minutes=cal.proxy_age_minutes,
+        calibration_method=cal.calibration_method,
+        futures_symbol=cfg.futures_proxy if target_symbol == "XAUUSD" else None,
+        futures_price=cal.reference_price if target_symbol == "XAUUSD" else None,
+        calibrated_at_utc=cal.calibrated_at_utc,
+        reference_source_symbol=cal.reference_source_symbol,
+        reference_interval=cal.reference_interval,
+        proxy_interval=cal.proxy_interval,
+        source_pair_skew_minutes=cal.source_pair_skew_minutes,
     )
 
 def classify_call_wall_action(

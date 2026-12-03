@@ -4,7 +4,9 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import tempfile
 import math
 import time
 import pandas as pd
@@ -65,13 +67,116 @@ def calculate_risk_position_size(
 
 
 def log_daily_signal_snapshot(summary: SwingLevelSummary, log_path: Path = SIGNAL_LOG_PATH) -> None:
-    """Appends daily swing levels and regime state to JSONL for historical tracking."""
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    record = asdict(summary)
-    record["logged_at_utc"] = datetime.now(timezone.utc).isoformat()
-    with log_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    """Backward-compatible single-summary wrapper around the atomic batch writer."""
+    log_daily_signal_snapshots([summary], log_path)
 
+
+def log_daily_signal_snapshots(
+    summaries: list[SwingLevelSummary],
+    log_path: Path = SIGNAL_LOG_PATH,
+) -> None:
+    """
+    Atomically upsert a batch of daily signal snapshots in one file replacement.
+
+    Records are keyed by (target_symbol, snapshot_date). Repeated keys in the
+    input batch use the last supplied summary. Existing malformed or unkeyed
+    history fails closed without changing the original file.
+    """
+    replacements: dict[tuple[str, str], dict] = {}
+    logged_at_utc = datetime.now(timezone.utc).isoformat()
+
+    for summary in summaries:
+        record = asdict(summary)
+        target_symbol = record.get("target_symbol")
+        snapshot_date = record.get("snapshot_date")
+        if not isinstance(target_symbol, str) or not target_symbol.strip():
+            raise ValueError("Daily signal snapshot requires a non-empty target_symbol.")
+        if not isinstance(snapshot_date, str) or not snapshot_date.strip():
+            raise ValueError("Daily signal snapshot requires a non-empty snapshot_date.")
+
+        record["logged_at_utc"] = logged_at_utc
+        replacements[(target_symbol, snapshot_date)] = record
+
+    if not replacements:
+        return
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    retained_records: list[dict] = []
+    inserted_keys: set[tuple[str, str]] = set()
+
+    if log_path.exists():
+        with log_path.open("r", encoding="utf-8") as source:
+            for line_number, line in enumerate(source, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    existing = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Cannot update daily signal history: malformed JSON on line {line_number}; "
+                        "the original file was left unchanged."
+                    ) from exc
+
+                if not isinstance(existing, dict):
+                    raise ValueError(
+                        f"Cannot update daily signal history: line {line_number} is not a JSON object; "
+                        "the original file was left unchanged."
+                    )
+
+                existing_symbol = existing.get("target_symbol")
+                existing_date = existing.get("snapshot_date")
+                if (
+                    not isinstance(existing_symbol, str)
+                    or not existing_symbol.strip()
+                    or not isinstance(existing_date, str)
+                    or not existing_date.strip()
+                ):
+                    raise ValueError(
+                        f"Cannot update daily signal history: line {line_number} lacks a valid "
+                        "target_symbol/snapshot_date key; the original file was left unchanged."
+                    )
+
+                key = (existing_symbol, existing_date)
+                if key in replacements:
+                    if key not in inserted_keys:
+                        retained_records.append(replacements[key])
+                        inserted_keys.add(key)
+                    # Collapse old duplicates only for keys replaced by this batch.
+                    continue
+
+                retained_records.append(existing)
+
+    for key, record in replacements.items():
+        if key not in inserted_keys:
+            retained_records.append(record)
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{log_path.name}.",
+            suffix=".tmp",
+            dir=log_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            for item in retained_records:
+                temporary_file.write(json.dumps(item, ensure_ascii=False) + "\n")
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+
+        # One same-directory replace commits the entire instrument batch atomically.
+        os.replace(temporary_path, log_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                # Preserve the original write/replace exception if cleanup also fails.
+                pass
 
 def open_paper_trade(
     summary: SwingLevelSummary,
@@ -85,6 +190,11 @@ def open_paper_trade(
     csv_path: Path = JOURNAL_CSV_PATH,
 ) -> PaperTradeEntry:
     """Records a new paper swing trade linked to the active options-flow regime."""
+    if summary.target_symbol == "XAUUSD":
+        raise ValueError(
+            "Gold paper journaling is disabled in futures-native mode. The current levels are GC futures "
+            "equivalents, not broker XAUUSD prices; convert them manually and use a dedicated broker-price journal."
+        )
     direction_norm = direction.upper().strip()
     if direction_norm not in {"LONG", "SHORT"}:
         raise ValueError("direction must be 'LONG' or 'SHORT'")
