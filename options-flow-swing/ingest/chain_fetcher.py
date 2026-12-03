@@ -254,6 +254,63 @@ def _instrument_value(cfg: object, name: str, default: object) -> object:
     return getattr(cfg, name, default)
 
 
+def _format_open_interest_diagnostics(
+    df: pd.DataFrame,
+    *,
+    now_utc: datetime | pd.Timestamp | None = None,
+) -> str:
+    """Describe provider OI coverage before normalization can blur missing fields."""
+    contract_count = len(df) if isinstance(df, pd.DataFrame) else 0
+    oi_column = (
+        "openInterest" if isinstance(df, pd.DataFrame) and "openInterest" in df.columns
+        else "open_interest" if isinstance(df, pd.DataFrame) and "open_interest" in df.columns
+        else None
+    )
+
+    if oi_column is None:
+        positive_count = zero_count = invalid_count = negative_count = 0
+        missing_count = contract_count
+        total_oi = 0.0
+        field_label = "ABSENT"
+        field_present = "no"
+    else:
+        raw_oi = df[oi_column]
+        numeric_oi = pd.to_numeric(raw_oi, errors="coerce")
+        missing_mask = raw_oi.isna()
+        invalid_mask = ~missing_mask & numeric_oi.isna()
+        positive_count = int((numeric_oi > 0).fillna(False).sum())
+        zero_count = int((numeric_oi == 0).fillna(False).sum())
+        negative_count = int((numeric_oi < 0).fillna(False).sum())
+        missing_count = int(missing_mask.sum())
+        invalid_count = int(invalid_mask.sum())
+        total_oi = float(numeric_oi.clip(lower=0.0).fillna(0.0).sum())
+        field_label = oi_column
+        field_present = "yes"
+
+    current = pd.Timestamp(now_utc if now_utc is not None else datetime.now(timezone.utc))
+    current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
+    new_york = current.tz_convert("America/New_York")
+    minute_of_day = new_york.hour * 60 + new_york.minute
+
+    if new_york.weekday() >= 5:
+        clock_hint = "WEEKEND_CLOCK"
+    elif minute_of_day < (9 * 60 + 30):
+        clock_hint = "PRE_MARKET_CLOCK"
+    elif minute_of_day < (16 * 60):
+        clock_hint = "REGULAR_HOURS_CLOCK_WINDOW"
+    else:
+        clock_hint = "AFTER_HOURS_CLOCK"
+
+    return (
+        f"field={field_label}; field_present={field_present}; contracts={contract_count}; "
+        f"positive={positive_count}; zero={zero_count}; missing={missing_count}; "
+        f"invalid={invalid_count}; negative={negative_count}; total={total_oi:,.2f}; "
+        f"us_equity_clock_hint={clock_hint}; "
+        f"new_york_time={new_york.isoformat(timespec='minutes')}; "
+        "holiday_calendar=not_checked"
+    )
+
+
 def fetch_proxy_chain(
     proxy_symbol: str,
     target_symbol: str,
@@ -414,7 +471,14 @@ def fetch_proxy_chain(
     )
     if not report.is_valid:
         details = "; ".join(report.errors)
-        raise DataQualityError(f"Rejected {proxy_symbol} snapshot: {details}")
+        oi_diagnostics = _format_open_interest_diagnostics(
+            combined,
+            now_utc=fetched_at,
+        )
+        raise DataQualityError(
+            f"Rejected {proxy_symbol} snapshot: {details}; "
+            f"open_interest_diagnostics=[{oi_diagnostics}]"
+        )
     for warning in report.warnings:
         print(f"[WARN] {proxy_symbol} ({target_symbol}): {warning}")
 
