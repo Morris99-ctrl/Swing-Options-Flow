@@ -1200,7 +1200,76 @@ def test_xau_proxy_calibration_maps_gld_options_to_explicit_gc_contract(monkeypa
     assert cal.proxy_asof_utc == "2026-12-02T16:00:00+00:00"
     assert cal.reference_age_minutes == pytest.approx(2.0)
     assert cal.proxy_age_minutes == pytest.approx(2.0)
+    assert cal.reference_source_symbol == "GCG27.CMX"
+    assert cal.reference_interval == "5m"
+    assert cal.proxy_interval == "5m"
+    assert cal.source_pair_skew_minutes == pytest.approx(0.0)
     assert cal.calibration_method == "GLD_TO_GC_FUTURES_EQUIVALENT"
+
+
+def test_nas100_source_metadata_flows_into_swing_summary_and_daily_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from types import SimpleNamespace
+    import json
+
+    import signals.swing_levels as levels_mod
+    from backtest.paper_journal import log_daily_signal_snapshots
+    from enrich.proxy_mapper import ProxyCalibration
+
+    calibration = ProxyCalibration(
+        target_symbol="NAS100",
+        proxy_symbol="QQQ",
+        reference_price=27679.60,
+        proxy_spot=673.54,
+        ratio=27679.60 / 673.54,
+        reference_symbol="NAS100",
+        calibrated_at_utc="2026-12-03T17:00:00+00:00",
+        reference_asof_utc="2026-12-03T16:52:00+00:00",
+        proxy_asof_utc="2026-12-03T16:55:00+00:00",
+        reference_age_minutes=8.0,
+        proxy_age_minutes=5.0,
+        calibration_method="INDEX_REFERENCE",
+        reference_source_symbol="^NDX",
+        reference_interval="1h",
+        proxy_interval="5m",
+        source_pair_skew_minutes=3.0,
+    )
+    monkeypatch.setattr(
+        levels_mod,
+        "SWING_INSTRUMENTS",
+        {"NAS100": SimpleNamespace(primary_proxy="QQQ")},
+    )
+    monkeypatch.setattr(levels_mod, "fetch_live_calibration", lambda **_: calibration)
+
+    strike_gex = pd.DataFrame(
+        {
+            "snapshot_date": ["2026-12-03", "2026-12-03"],
+            "spot_price": [673.54, 673.54],
+            "call_oi": [100, 200],
+            "put_oi": [300, 100],
+            "net_gex": [-1_000_000.0, 2_000_000.0],
+            "strike": [670.0, 680.0],
+        }
+    )
+
+    summary = levels_mod.compute_swing_levels(strike_gex, "NAS100")
+
+    assert summary.reference_source_symbol == "^NDX"
+    assert summary.reference_interval == "1h"
+    assert summary.proxy_interval == "5m"
+    assert summary.source_pair_skew_minutes == pytest.approx(3.0)
+    assert summary.reference_asof_utc == "2026-12-03T16:52:00+00:00"
+    assert summary.proxy_asof_utc == "2026-12-03T16:55:00+00:00"
+
+    history_path = tmp_path / "daily_swing_signals.jsonl"
+    log_daily_signal_snapshots([summary], history_path)
+    record = json.loads(history_path.read_text(encoding="utf-8").strip())
+    assert record["reference_source_symbol"] == "^NDX"
+    assert record["reference_interval"] == "1h"
+    assert record["proxy_interval"] == "5m"
+    assert record["source_pair_skew_minutes"] == pytest.approx(3.0)
 
 
 def test_gold_reference_pair_skips_in_progress_five_minute_bars(monkeypatch: pytest.MonkeyPatch):
